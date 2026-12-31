@@ -1,185 +1,324 @@
-from fastapi import APIRouter, Depends, Security, HTTPException, status
+import math
+from datetime import date
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Security, status
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
+from core.cache import cache_delete_pattern
+from core.timezone import current_local_time, get_user_timezone
+from dependencies import CurrentUser, get_current_user, get_db
+from models.categoria import Categoria
+from models.cuenta import Cuenta
 from models.flujo import Flujo
-from schemas.flujo import FlujoCreate, FlujoUpdate, FlujoOut
-from dependencies import get_current_user, CurrentUser, get_db
-
-from core.cache import cache_get, cache_set, cache_delete_pattern
-
-router = APIRouter(
-    prefix="/flujo",
-    tags=["Flujo"]
+from schemas.flujo import (
+    FlujoBatchDeleteIn,
+    FlujoBatchUpdateIn,
+    FlujoCreate,
+    FlujoOut,
+    FlujoPaginatedOut,
+    FlujoUpdate,
 )
 
-# =========================================================
-# SERIALIZADOR DE FLUJO (CLAVE PARA REDIS)
-# =========================================================
-def serialize_flujo(flujos: list[Flujo]) -> list[dict]:
-    return [
-        {
-            "id": f.id,
-            "fecha": f.fecha.isoformat(),
-            "descripcion": f.descripcion,
-            "categoria_id": f.categoria_id,
-            "cuenta_id": f.cuenta_id,
-            "tipo_movimiento": f.tipo_movimiento,
-            "tipo_egreso": f.tipo_egreso,
-            "estado": f.estado,
-            "monto": float(f.monto),  # type: ignore
-            "transferencia_id": f.transferencia_id
-        }
-        for f in flujos
-    ]
+router = APIRouter(prefix="/flujo", tags=["Flujo"])
 
-# =========================================================
-# CREAR MOVIMIENTO
-# =========================================================
+
+def _apply_flujo_filters(
+    query,
+    *,
+    search: str | None = None,
+    fecha_inicio: date | None = None,
+    fecha_fin: date | None = None,
+    tipo_movimiento: str | None = None,
+    cuenta_id: int | None = None,
+    categoria_id: int | None = None,
+    estado: str | None = None,
+    include_transfers: bool = False,
+):
+    if not include_transfers:
+        query = query.filter(Flujo.transferencia_id.is_(None))
+    if search:
+        query = query.filter(Flujo.descripcion.ilike(f"%{search.strip()}%"))
+    if fecha_inicio:
+        query = query.filter(Flujo.fecha >= fecha_inicio)
+    if fecha_fin:
+        query = query.filter(Flujo.fecha <= fecha_fin)
+    if tipo_movimiento:
+        query = query.filter(Flujo.tipo_movimiento == tipo_movimiento)
+    if cuenta_id:
+        query = query.filter(Flujo.cuenta_id == cuenta_id)
+    if categoria_id:
+        query = query.filter(Flujo.categoria_id == categoria_id)
+    if estado:
+        query = query.filter(Flujo.estado == estado)
+    return query
+
+
 @router.post("/", response_model=FlujoOut)
 async def crear_movimiento(
     data: FlujoCreate,
     user: CurrentUser = Security(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    """
-    Registra un movimiento financiero (Ingreso o Egreso).
+    cuenta = (
+        db.query(Cuenta)
+        .filter(Cuenta.id == data.cuenta_id, Cuenta.usuario_id == user.id)
+        .first()
+    )
+    if not cuenta:
+        raise HTTPException(status_code=404, detail="Cuenta no encontrada")
 
-    Puede ser:
-    - Un movimiento manual
-    - Parte de una transferencia (vinculado por transferencia_id)
+    categoria = (
+        db.query(Categoria)
+        .filter(Categoria.id == data.categoria_id, Categoria.usuario_id == user.id)
+        .first()
+    )
+    if not categoria:
+        raise HTTPException(status_code=404, detail="Categoría no encontrada")
 
-    Reglas:
-    -------
-    - Si es Egreso, tipo_egreso es obligatorio
-    - Si es Ingreso, tipo_egreso debe ser NULL
-    """
-
+    user_tz = get_user_timezone(db, user.id)
     movimiento = Flujo(
         usuario_id=user.id,
         fecha=data.fecha,
+        hora=data.hora or current_local_time(user_tz),
         descripcion=data.descripcion,
         categoria_id=data.categoria_id,
         cuenta_id=data.cuenta_id,
         tipo_movimiento=data.tipo_movimiento,
         tipo_egreso=data.tipo_egreso,
         estado=data.estado,
-        monto=data.monto
+        monto=data.monto,
     )
 
     db.add(movimiento)
     db.commit()
     db.refresh(movimiento)
 
-    # 🧨 INVALIDACIÓN
     await cache_delete_pattern(f"flujo:list:{user.id}")
     await cache_delete_pattern(f"saldos:*:{user.id}*")
-
     return movimiento
 
 
-# =========================================================
-# LISTAR MOVIMIENTOS DEL USUARIO (CACHE)
-# =========================================================
 @router.get("/", response_model=list[FlujoOut])
 async def listar_movimientos(
+    search: str | None = Query(default=None),
+    fecha_inicio: date | None = Query(default=None),
+    fecha_fin: date | None = Query(default=None),
+    tipo_movimiento: str | None = Query(default=None),
+    cuenta_id: int | None = Query(default=None),
+    categoria_id: int | None = Query(default=None),
+    estado: str | None = Query(default=None),
+    include_transfers: bool = Query(default=False),
     user: CurrentUser = Security(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    """
-    Lista todos los movimientos financieros del usuario.
+    query = _apply_flujo_filters(
+        db.query(Flujo).filter(Flujo.usuario_id == user.id),
+        search=search,
+        fecha_inicio=fecha_inicio,
+        fecha_fin=fecha_fin,
+        tipo_movimiento=tipo_movimiento,
+        cuenta_id=cuenta_id,
+        categoria_id=categoria_id,
+        estado=estado,
+        include_transfers=include_transfers,
+    )
+    return query.order_by(Flujo.fecha.desc(), Flujo.hora.desc(), Flujo.id.desc()).all()
 
-    - Se ordenan por fecha descendente y luego por ID.
-    - Resultado cacheado en Redis.
-    """
-    cache_key = f"flujo:list:{user.id}"
 
-    cached = await cache_get(cache_key)
-    if cached is not None:
-        return cached
+@router.get("/paginated", response_model=FlujoPaginatedOut)
+async def listar_movimientos_paginados(
+    search: str | None = Query(default=None),
+    fecha_inicio: date | None = Query(default=None),
+    fecha_fin: date | None = Query(default=None),
+    tipo_movimiento: str | None = Query(default=None),
+    cuenta_id: int | None = Query(default=None),
+    categoria_id: int | None = Query(default=None),
+    estado: str | None = Query(default=None),
+    include_transfers: bool = Query(default=False),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=10, le=100),
+    user: CurrentUser = Security(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if page_size not in (10, 25, 50, 100):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="page_size debe ser 10, 25, 50 o 100",
+        )
+    base_query = _apply_flujo_filters(
+        db.query(Flujo).filter(Flujo.usuario_id == user.id),
+        search=search,
+        fecha_inicio=fecha_inicio,
+        fecha_fin=fecha_fin,
+        cuenta_id=cuenta_id,
+        categoria_id=categoria_id,
+        estado=estado,
+        include_transfers=include_transfers,
+    )
 
-    flujos = (
-        db.query(Flujo)
-        .filter(Flujo.usuario_id == user.id)
-        .order_by(Flujo.fecha.desc(), Flujo.id.desc())
+    ing_sum, egr_sum = (
+        base_query.with_entities(
+            func.coalesce(
+                func.sum(case((Flujo.tipo_movimiento == "Ingreso", Flujo.monto), else_=0)),
+                0,
+            ),
+            func.coalesce(
+                func.sum(case((Flujo.tipo_movimiento == "Egreso", Flujo.monto), else_=0)),
+                0,
+            ),
+        ).first()
+        or (0, 0)
+    )
+    total_ingresos = round(float(ing_sum or 0), 2)
+    total_egresos = round(float(egr_sum or 0), 2)
+    balance_neto = round(total_ingresos - total_egresos, 2)
+
+    filtered_query = (
+        base_query.filter(Flujo.tipo_movimiento == tipo_movimiento)
+        if tipo_movimiento
+        else base_query
+    )
+    total = int(filtered_query.with_entities(func.count(Flujo.id)).scalar() or 0)
+    total_pages = max(1, math.ceil(total / page_size))
+    safe_page = min(page, total_pages)
+    items = (
+        filtered_query.order_by(Flujo.fecha.desc(), Flujo.hora.desc(), Flujo.id.desc())
+        .offset((safe_page - 1) * page_size)
+        .limit(page_size)
         .all()
     )
 
-    serialized = serialize_flujo(flujos)
-    await cache_set(cache_key, serialized)
+    return {
+        "items": items,
+        "total": total,
+        "page": safe_page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "total_ingresos": total_ingresos,
+        "total_egresos": total_egresos,
+        "balance_neto": balance_neto,
+    }
 
-    return serialized
+
+@router.post("/batch/delete")
+async def batch_delete_movimientos(
+    data: FlujoBatchDeleteIn,
+    user: CurrentUser = Security(get_current_user),
+    db: Session = Depends(get_db),
+):
+    deleted = (
+        db.query(Flujo)
+        .filter(
+            Flujo.usuario_id == user.id,
+            Flujo.id.in_(data.ids),
+            Flujo.transferencia_id.is_(None),
+        )
+        .delete(synchronize_session=False)
+    )
+    db.commit()
+
+    await cache_delete_pattern(f"flujo:list:{user.id}")
+    await cache_delete_pattern(f"saldos:*:{user.id}*")
+    return {"deleted": int(deleted)}
 
 
-# =========================================================
-# ACTUALIZAR MOVIMIENTO (PATCH SEMÁNTICO)
-# =========================================================
+@router.post("/batch/update")
+async def batch_update_movimientos(
+    data: FlujoBatchUpdateIn,
+    user: CurrentUser = Security(get_current_user),
+    db: Session = Depends(get_db),
+):
+    updates: dict = {}
+    if data.estado is not None:
+        updates[Flujo.estado] = data.estado
+    if data.categoria_id is not None:
+        cat = (
+            db.query(Categoria)
+            .filter(Categoria.id == data.categoria_id, Categoria.usuario_id == user.id)
+            .first()
+        )
+        if not cat:
+            raise HTTPException(status_code=404, detail="Categoría no encontrada")
+        updates[Flujo.categoria_id] = data.categoria_id
+
+    if not updates:
+        return {"updated": 0}
+
+    updated = (
+        db.query(Flujo)
+        .filter(
+            Flujo.usuario_id == user.id,
+            Flujo.id.in_(data.ids),
+            Flujo.transferencia_id.is_(None),
+        )
+        .update(updates, synchronize_session=False)
+    )
+    db.commit()
+
+    await cache_delete_pattern(f"flujo:list:{user.id}")
+    await cache_delete_pattern(f"saldos:*:{user.id}*")
+    return {"updated": int(updated)}
+
+
 @router.put("/{movimiento_id}", response_model=FlujoOut)
 async def actualizar_movimiento(
     movimiento_id: int,
     data: FlujoUpdate,
     user: CurrentUser = Security(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    """
-    Actualiza parcialmente un movimiento financiero existente.
-
-    Solo se modifican los campos enviados en la petición.
-    """
     movimiento = (
         db.query(Flujo)
-        .filter(
-            Flujo.id == movimiento_id,
-            Flujo.usuario_id == user.id
-        )
+        .filter(Flujo.id == movimiento_id, Flujo.usuario_id == user.id)
         .first()
     )
-
     if not movimiento:
         raise HTTPException(status_code=404, detail="Movimiento no encontrado")
 
+    if movimiento.transferencia_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Los movimientos de una transferencia solo se editan desde Transferencias",
+        )
+
     for campo, valor in data.model_dump(exclude_unset=True).items():
+        if campo == "tipo_egreso" and movimiento.tipo_movimiento == "Ingreso":
+            continue
+        if campo == "hora" and valor is None:
+            continue
         setattr(movimiento, campo, valor)
 
     db.commit()
     db.refresh(movimiento)
 
-    # 🧨 INVALIDACIÓN
     await cache_delete_pattern(f"flujo:list:{user.id}")
     await cache_delete_pattern(f"saldos:*:{user.id}*")
-
     return movimiento
 
 
-# =========================================================
-# ELIMINAR MOVIMIENTO
-# =========================================================
 @router.delete("/{movimiento_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def eliminar_movimiento(
     movimiento_id: int,
     user: CurrentUser = Security(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    """
-    Elimina un movimiento financiero del usuario.
-
-    No permite eliminar movimientos que estén ligados
-    a una transferencia.
-    """
     movimiento = (
         db.query(Flujo)
-        .filter(
-            Flujo.id == movimiento_id,
-            Flujo.usuario_id == user.id
-        )
+        .filter(Flujo.id == movimiento_id, Flujo.usuario_id == user.id)
         .first()
     )
-
     if not movimiento:
         raise HTTPException(status_code=404, detail="Movimiento no encontrado")
+
+    if movimiento.transferencia_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Los movimientos de una transferencia solo se revierten desde Transferencias",
+        )
 
     db.delete(movimiento)
     db.commit()
 
-    # 🧨 INVALIDACIÓN
     await cache_delete_pattern(f"flujo:list:{user.id}")
     await cache_delete_pattern(f"saldos:*:{user.id}*")

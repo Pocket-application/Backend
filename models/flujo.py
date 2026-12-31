@@ -3,6 +3,7 @@ from sqlalchemy import (
     Integer,
     String,
     Date,
+    Time,
     Numeric,
     ForeignKey,
     CheckConstraint
@@ -11,7 +12,7 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 from database import Base
 from sqlalchemy import Enum
-from datetime import date
+from core.timezone import current_local_time, today_local
 
 TipoMovimientoEnum = Enum(
     "Ingreso",
@@ -50,7 +51,7 @@ class Flujo(Base):
     id = Column(Integer, primary_key=True)
 
     usuario_id = Column(
-        String(7),
+        String(9),
         ForeignKey("usuarios.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
@@ -60,8 +61,15 @@ class Flujo(Base):
     fecha = Column(
         Date,
         nullable=False,
-        default= date.today,
+        default=today_local,
         doc="Fecha efectiva del movimiento."
+    )
+
+    hora = Column(
+        Time,
+        nullable=False,
+        default=current_local_time,
+        doc="Hora y minutos del movimiento."
     )
 
     descripcion = Column(

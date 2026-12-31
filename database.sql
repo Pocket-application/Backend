@@ -358,4 +358,87 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+-- =========================================================
+-- EXTENSIONES POCKET (FASES 1-2)
+-- =========================================================
+
+ALTER TABLE refresh_tokens
+    ADD COLUMN IF NOT EXISTS user_agent TEXT,
+    ADD COLUMN IF NOT EXISTS ip_address TEXT,
+    ADD COLUMN IF NOT EXISTS last_used_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+    id SERIAL PRIMARY KEY,
+    usuario_id VARCHAR(9) NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+    token_hash VARCHAR(64) NOT NULL UNIQUE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    used_at TIMESTAMPTZ NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_password_reset_usuario ON password_reset_tokens(usuario_id);
+
+ALTER TABLE cuentas
+    ADD COLUMN IF NOT EXISTS tipo VARCHAR(32) NOT NULL DEFAULT 'banco',
+    ADD COLUMN IF NOT EXISTS cupo_credito NUMERIC(14,2) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS color VARCHAR(32) NOT NULL DEFAULT '#10B981',
+    ADD COLUMN IF NOT EXISTS icono VARCHAR(40) NOT NULL DEFAULT 'wallet',
+    ADD COLUMN IF NOT EXISTS institucion TEXT,
+    ADD COLUMN IF NOT EXISTS activa BOOLEAN NOT NULL DEFAULT TRUE;
+
+-- =========================================================
+-- EXTENSIONES POCKET (FASES 3-4)
+-- =========================================================
+
+ALTER TABLE categorias
+    ADD COLUMN IF NOT EXISTS parent_id INT NULL REFERENCES categorias(id) ON DELETE SET NULL,
+    ADD COLUMN IF NOT EXISTS presupuesto_mensual NUMERIC(14,2) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS color VARCHAR(32) NOT NULL DEFAULT '#10B981',
+    ADD COLUMN IF NOT EXISTS icono VARCHAR(40) NOT NULL DEFAULT 'tag';
+
+ALTER TABLE transferencias
+    ADD COLUMN IF NOT EXISTS comision NUMERIC(14,2) NOT NULL DEFAULT 0;
+
+-- =========================================================
+-- EXTENSIONES POCKET (FASES 5-6)
+-- =========================================================
+
+CREATE TABLE IF NOT EXISTS compromisos (
+    id SERIAL PRIMARY KEY,
+    usuario_id VARCHAR(9) NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+    titulo TEXT NOT NULL,
+    monto NUMERIC(14,2) NOT NULL CHECK (monto > 0),
+    tipo_movimiento tipo_movimiento_enum NOT NULL DEFAULT 'Egreso',
+    cuenta_id INT NOT NULL REFERENCES cuentas(id) ON DELETE RESTRICT,
+    categoria_id INT NOT NULL REFERENCES categorias(id) ON DELETE RESTRICT,
+    frecuencia VARCHAR(20) NOT NULL DEFAULT 'unico',
+    fecha_inicio DATE NOT NULL,
+    fecha_fin DATE NULL,
+    activo BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_compromisos_usuario ON compromisos(usuario_id);
+
+CREATE TABLE IF NOT EXISTS compromiso_ejecuciones (
+    id SERIAL PRIMARY KEY,
+    compromiso_id INT NOT NULL REFERENCES compromisos(id) ON DELETE CASCADE,
+    usuario_id VARCHAR(9) NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+    fecha_programada DATE NOT NULL,
+    flujo_id INT NULL REFERENCES flujo(id) ON DELETE SET NULL,
+    pagado_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (compromiso_id, fecha_programada)
+);
+
+CREATE INDEX IF NOT EXISTS idx_compromiso_ejec_usuario ON compromiso_ejecuciones(usuario_id);
+
+CREATE TABLE IF NOT EXISTS usuario_preferencias (
+    usuario_id VARCHAR(9) PRIMARY KEY REFERENCES usuarios(id) ON DELETE CASCADE,
+    moneda VARCHAR(8) NOT NULL DEFAULT 'COP',
+    formato_numerico VARCHAR(16) NOT NULL DEFAULT 'es-CO',
+    dia_corte INT NOT NULL DEFAULT 1 CHECK (dia_corte BETWEEN 1 AND 31),
+    idioma VARCHAR(8) NOT NULL DEFAULT 'es',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 COMMIT;

@@ -1,3 +1,4 @@
+import ipaddress
 import time
 import json
 from threading import Lock
@@ -12,6 +13,7 @@ SECRET_KEY = settings.secret_key
 ALGORITHM = settings.algorithm
 
 PUBLIC_PATH_PREFIXES = (
+    "/health",
     "/docs",
     "/redoc",
     "/openapi.json",
@@ -22,11 +24,15 @@ PUBLIC_PATH_PREFIXES = (
 NO_AUDIT_PATHS = (
     "/auth/login",
     "/auth/refresh",
+    "/auth/forgot-password",
+    "/auth/reset-password",
     "/usuarios",
 )
 
 RATE_LIMIT_RULES = {
     "/auth/login": (5, 300),
+    "/auth/forgot-password": (5, 300),
+    "/auth/reset-password": (5, 300),
     "/usuarios": (5, 60),
 }
 
@@ -65,7 +71,11 @@ async def auditoria_middleware(request: Request, call_next):
     start = time.time()
     usuario_id = None
     status_code = 500
-    ip = request.client.host if request.client else "unknown"
+    raw_ip = request.client.host if request.client else None
+    try:
+        ip = str(ipaddress.ip_address(raw_ip)) if raw_ip else None
+    except ValueError:
+        ip = None
     method = request.method
 
     # 🔹 Rate limit
@@ -97,46 +107,51 @@ async def auditoria_middleware(request: Request, call_next):
 
     finally:
         # ❗ Auditoría JAMÁS debe romper la app
-        if path in NO_AUDIT_PATHS:
-            pass
-
-        try:
-            duration_ms = int((time.time() - start) * 1000)
-
-            db = SessionLocal()
-            last = db.query(Auditoria.firma).order_by(Auditoria.id.desc()).first()
-            firma_anterior = last[0] if last else None
-
-            log_data = {
-                "usuario_id": usuario_id,
-                "metodo": method,
-                "ruta": path,
-                "status_code": status_code,
-                "ip": ip,
-                "duracion_ms": duration_ms,
-            }
-
-            firma = sign_log(log_data, firma_anterior)
-
-            db.add(
-                Auditoria(
-                    usuario_id=usuario_id,
-                    metodo=method,
-                    ruta=path,
-                    status_code=status_code,
-                    ip=ip,
-                    duracion_ms=duration_ms,
-                    firma=firma,
-                    firma_anterior=firma_anterior,
-                )
-            )
-            db.commit()
-
-        except Exception as e:
-            print("⚠️ Auditoría falló:", e)
-
-        finally:
+        if path not in NO_AUDIT_PATHS:
+            db = None
             try:
-                db.close()  # type: ignore
-            except Exception:
-                pass
+                duration_ms = int((time.time() - start) * 1000)
+
+                db = SessionLocal()
+                last = db.query(Auditoria.firma).order_by(Auditoria.id.desc()).first()
+                firma_anterior = last[0] if last else None
+
+                log_data = {
+                    "usuario_id": usuario_id,
+                    "metodo": method,
+                    "ruta": path,
+                    "status_code": status_code,
+                    "ip": ip,
+                    "duracion_ms": duration_ms,
+                }
+
+                firma = sign_log(log_data, firma_anterior)
+
+                db.add(
+                    Auditoria(
+                        usuario_id=usuario_id,
+                        metodo=method,
+                        ruta=path,
+                        status_code=status_code,
+                        ip=ip,
+                        duracion_ms=duration_ms,
+                        firma=firma,
+                        firma_anterior=firma_anterior,
+                    )
+                )
+                db.commit()
+
+            except Exception as e:
+                if db is not None:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                print("⚠️ Auditoría falló:", e)
+
+            finally:
+                if db is not None:
+                    try:
+                        db.close()
+                    except Exception:
+                        pass

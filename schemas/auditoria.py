@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Optional
-from pydantic import BaseModel, IPvAnyAddress, Json
+from pydantic import BaseModel, ConfigDict, IPvAnyAddress, Json
 
 class AuditoriaResponse(BaseModel):
     id: int
@@ -16,5 +16,4 @@ class AuditoriaResponse(BaseModel):
     firma_anterior: Optional[str] = None
     fecha: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)

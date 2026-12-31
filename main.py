@@ -2,7 +2,18 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from middleware.logging import auditoria_middleware
-from routers import auth, usuarios, cuentas, categorias, flujo, transferencias, saldos, auditoria
+from routers import (
+    auth,
+    usuarios,
+    cuentas,
+    categorias,
+    flujo,
+    transferencias,
+    saldos,
+    auditoria,
+    calendario,
+    reportes,
+)
 
 app = FastAPI(title="Sistema Financiero")
 
@@ -34,6 +45,8 @@ app.include_router(flujo.router)
 app.include_router(transferencias.router)
 app.include_router(saldos.router)
 app.include_router(auditoria.router)
+app.include_router(calendario.router)
+app.include_router(reportes.router)
 
 @app.get("/health")
 def health():

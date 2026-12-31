@@ -1,6 +1,17 @@
-from sqlalchemy import Column, Integer, String, ForeignKey, CheckConstraint, UniqueConstraint, Enum
-from database import Base
 import enum
+
+from sqlalchemy import (
+    CheckConstraint,
+    Column,
+    Enum,
+    ForeignKey,
+    Integer,
+    Numeric,
+    String,
+    UniqueConstraint,
+)
+
+from database import Base
 
 
 class TipoMovimientoEnum(str, enum.Enum):
@@ -9,48 +20,37 @@ class TipoMovimientoEnum(str, enum.Enum):
 
 
 class Categoria(Base):
-    """
-    Clasificación lógica de movimientos financieros del usuario.
-
-    Las categorías:
-    - Permiten agrupar ingresos y egresos
-    - Son específicas por usuario
-    - Definen qué tipo de movimiento pueden contener
-    """
-
     __tablename__ = "categorias"
 
     id = Column(Integer, primary_key=True)
-
     usuario_id = Column(
         String(9),
         ForeignKey("usuarios.id", ondelete="CASCADE"),
         nullable=False,
-        doc="Usuario propietario de la categoría."
     )
-
-    nombre = Column(
-        String,
-        nullable=False,
-        doc="Nombre descriptivo de la categoría."
-    )
-
+    nombre = Column(String, nullable=False)
     tipo_movimiento = Column(
         Enum(TipoMovimientoEnum, name="tipo_movimiento_enum", create_type=False),
         nullable=False,
-        doc="Tipo de movimiento permitido: Ingreso o Egreso"
     )
-
+    parent_id = Column(
+        Integer,
+        ForeignKey("categorias.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    presupuesto_mensual = Column(Numeric(14, 2), nullable=False, default=0)
+    color = Column(String(32), nullable=False, default="#10B981")
+    icono = Column(String(40), nullable=False, default="tag")
 
     __table_args__ = (
         CheckConstraint(
             "tipo_movimiento IN ('Ingreso','Egreso')",
-            name="ck_categoria_tipo_movimiento"
+            name="ck_categoria_tipo_movimiento",
         ),
         UniqueConstraint(
             "usuario_id",
             "nombre",
             "tipo_movimiento",
-            name="uq_usuario_categoria"
+            name="uq_usuario_categoria",
         ),
     )

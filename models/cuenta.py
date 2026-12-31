@@ -1,38 +1,25 @@
-from sqlalchemy import Column, Integer, String, ForeignKey, UniqueConstraint
+from sqlalchemy import Boolean, Column, ForeignKey, Integer, Numeric, String, UniqueConstraint
+
 from database import Base
 
 
 class Cuenta(Base):
-    """
-    Representa una cuenta financiera del usuario.
-
-    Una cuenta:
-    - Almacena saldo implícito a través de flujos
-    - Puede participar en transferencias
-    - Es única por usuario
-    """
-
     __tablename__ = "cuentas"
 
     id = Column(Integer, primary_key=True)
-
     usuario_id = Column(
-        String(7),
+        String(9),
         ForeignKey("usuarios.id", ondelete="CASCADE"),
         nullable=False,
-        doc="Usuario propietario de la cuenta."
     )
-
-    nombre = Column(
-        String,
-        nullable=False,
-        doc="Nombre identificador de la cuenta (ej. Ahorros, Efectivo, Banco)."
-    )
+    nombre = Column(String, nullable=False)
+    tipo = Column(String(32), nullable=False, default="banco")
+    cupo_credito = Column(Numeric(14, 2), nullable=False, default=0)
+    color = Column(String(32), nullable=False, default="#10B981")
+    icono = Column(String(40), nullable=False, default="wallet")
+    institucion = Column(String, nullable=True)
+    activa = Column(Boolean, nullable=False, default=True)
 
     __table_args__ = (
-        UniqueConstraint(
-            "usuario_id",
-            "nombre",
-            name="uq_usuario_cuenta"
-        ),
+        UniqueConstraint("usuario_id", "nombre", name="uq_usuario_cuenta"),
     )
