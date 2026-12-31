@@ -6,7 +6,7 @@ from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from core.cache import cache_delete_pattern
-from core.timezone import current_local_time, get_user_timezone
+from core.timezone import current_local_time, get_user_timezone, today_local
 from dependencies import CurrentUser, get_current_user, get_db
 from models.categoria import Categoria
 from models.cuenta import Cuenta
@@ -21,6 +21,14 @@ from schemas.flujo import (
 )
 
 router = APIRouter(prefix="/flujo", tags=["Flujo"])
+
+
+def _ensure_not_future_confirmed(estado: str, fecha: date, user_tz: str) -> None:
+    if estado == "Confirmado" and fecha > today_local(user_tz):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No se pueden aprobar movimientos con fecha futura",
+        )
 
 
 def _apply_flujo_filters(
@@ -77,6 +85,8 @@ async def crear_movimiento(
         raise HTTPException(status_code=404, detail="Categoría no encontrada")
 
     user_tz = get_user_timezone(db, user.id)
+    estado_val = data.estado.value if hasattr(data.estado, "value") else str(data.estado)
+    _ensure_not_future_confirmed(estado_val, data.fecha, user_tz)
     movimiento = Flujo(
         usuario_id=user.id,
         fecha=data.fecha,
@@ -231,6 +241,25 @@ async def batch_update_movimientos(
 ):
     updates: dict = {}
     if data.estado is not None:
+        estado_val = data.estado.value if hasattr(data.estado, "value") else str(data.estado)
+        if estado_val == "Confirmado":
+            user_tz = get_user_timezone(db, user.id)
+            hoy = today_local(user_tz)
+            has_future = (
+                db.query(Flujo.id)
+                .filter(
+                    Flujo.usuario_id == user.id,
+                    Flujo.id.in_(data.ids),
+                    Flujo.transferencia_id.is_(None),
+                    Flujo.fecha > hoy,
+                )
+                .first()
+            )
+            if has_future:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="No se pueden aprobar movimientos con fecha futura",
+                )
         updates[Flujo.estado] = data.estado
     if data.categoria_id is not None:
         cat = (
@@ -282,7 +311,18 @@ async def actualizar_movimiento(
             detail="Los movimientos de una transferencia solo se editan desde Transferencias",
         )
 
-    for campo, valor in data.model_dump(exclude_unset=True).items():
+    payload = data.model_dump(exclude_unset=True)
+    user_tz = get_user_timezone(db, user.id)
+    next_estado = (
+        payload["estado"]
+        if "estado" in payload and payload["estado"] is not None
+        else (movimiento.estado.value if hasattr(movimiento.estado, "value") else str(movimiento.estado))
+    )
+    next_estado_val = next_estado.value if hasattr(next_estado, "value") else str(next_estado)
+    next_fecha = payload["fecha"] if "fecha" in payload and payload["fecha"] is not None else movimiento.fecha
+    _ensure_not_future_confirmed(next_estado_val, next_fecha, user_tz)
+
+    for campo, valor in payload.items():
         if campo == "tipo_egreso" and movimiento.tipo_movimiento == "Ingreso":
             continue
         if campo == "hora" and valor is None:

@@ -4,7 +4,7 @@ from datetime import date, timedelta
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
-from core.timezone import format_hora, get_user_timezone, today_local
+from core.timezone import current_local_time, format_hora, get_user_timezone, today_local
 from models.categoria import Categoria
 from models.compromiso import Compromiso, CompromisoEjecucion
 from models.cuenta import Cuenta
@@ -248,6 +248,7 @@ def ejecutar_compromiso(
     fecha_programada: date,
     monto_override=None,
     cuenta_id_override: int | None = None,
+    fecha_pago: date | None = None,
 ) -> dict:
     comp = (
         db.query(Compromiso)
@@ -257,6 +258,15 @@ def ejecutar_compromiso(
     if not comp:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Compromiso no encontrado"
+        )
+
+    user_tz = get_user_timezone(db, usuario_id)
+    hoy = today_local(user_tz)
+    effective_fecha = fecha_pago or fecha_programada
+    if effective_fecha > hoy:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No se pueden aprobar movimientos con fecha futura",
         )
 
     existing = (
@@ -287,7 +297,8 @@ def ejecutar_compromiso(
 
     flujo = Flujo(
         usuario_id=usuario_id,
-        fecha=fecha_programada,
+        fecha=effective_fecha,
+        hora=current_local_time(user_tz),
         descripcion=str(comp.titulo),
         categoria_id=comp.categoria_id,
         cuenta_id=cuenta_id,

@@ -261,3 +261,69 @@ def test_transaction_hora_create_edit_default_and_ordering(auth_client):
         "/flujo/", params={"fecha_inicio": "2026-12-30", "fecha_fin": "2026-12-30"}
     ).json()
     assert [m["descripcion"] for m in same_day_after] == ["Desayuno", "Cena"]
+
+
+def test_transactions_block_future_confirmed_allow_pending(auth_client):
+    from datetime import timedelta
+    from core.timezone import today_local
+
+    hoy = today_local()
+    futuro = hoy + timedelta(days=3)
+
+    acc = auth_client.post(
+        "/cuentas/", json={"nombre": "Cuenta Val", "tipo": "banco", "saldo_inicial": 100000}
+    ).json()
+    cat = auth_client.post(
+        "/categorias/", json={"nombre": "Servicios Val", "tipo_movimiento": "Egreso"}
+    ).json()
+
+    # Creating a confirmed movement with future date fails with 400
+    bad_create = auth_client.post(
+        "/flujo/",
+        json={
+            "fecha": futuro.isoformat(),
+            "descripcion": "Futuro confirmado",
+            "categoria_id": cat["id"],
+            "cuenta_id": acc["id"],
+            "tipo_movimiento": "Egreso",
+            "tipo_egreso": "Variable",
+            "estado": "Confirmado",
+            "monto": 20000,
+        },
+    )
+    assert bad_create.status_code == 400
+
+    # Creating a pending movement with future date succeeds
+    pending = auth_client.post(
+        "/flujo/",
+        json={
+            "fecha": futuro.isoformat(),
+            "descripcion": "Futuro pendiente",
+            "categoria_id": cat["id"],
+            "cuenta_id": acc["id"],
+            "tipo_movimiento": "Egreso",
+            "tipo_egreso": "Variable",
+            "estado": "Pendiente",
+            "monto": 20000,
+        },
+    )
+    assert pending.status_code == 200
+    mov_id = pending.json()["id"]
+
+    # Confirming without lowering date fails with 400
+    bad_confirm = auth_client.put(f"/flujo/{mov_id}", json={"estado": "Confirmado"})
+    assert bad_confirm.status_code == 400
+
+    # Batch confirming future pending movement fails with 400
+    bad_batch = auth_client.post(
+        "/flujo/batch/update", json={"ids": [mov_id], "estado": "Confirmado"}
+    )
+    assert bad_batch.status_code == 400
+
+    # Confirming with fecha = today succeeds
+    ok_confirm = auth_client.put(
+        f"/flujo/{mov_id}", json={"estado": "Confirmado", "fecha": hoy.isoformat()}
+    )
+    assert ok_confirm.status_code == 200
+    assert ok_confirm.json()["estado"] == "Confirmado"
+    assert ok_confirm.json()["fecha"] == hoy.isoformat()

@@ -81,6 +81,7 @@ class CalendarioMesOut(BaseModel):
 
 class EjecutarCompromisoIn(BaseModel):
     fecha_programada: date
+    fecha_pago: date | None = None
     monto: Decimal | None = Field(default=None, gt=0)
     cuenta_id: int | None = None
 

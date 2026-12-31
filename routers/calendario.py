@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Security
 from sqlalchemy.orm import Session
 
 from core.cache import cache_delete_pattern
-from core.timezone import today_local
+from core.timezone import get_user_timezone, today_local
 from dependencies import CurrentUser, get_current_user, get_db
 from models.categoria import Categoria
 from models.compromiso import Compromiso
@@ -65,6 +65,14 @@ async def crear_compromiso(
             status_code=400,
             detail="La fecha límite no puede ser anterior a la fecha inicial",
         )
+
+    if data.completado:
+        user_tz = get_user_timezone(db, user.id)
+        if data.fecha_inicio > today_local(user_tz):
+            raise HTTPException(
+                status_code=400,
+                detail="No se pueden aprobar movimientos con fecha futura",
+            )
 
     comp = Compromiso(
         usuario_id=user.id,
@@ -150,6 +158,7 @@ async def ejecutar_pago(
         fecha_programada=data.fecha_programada,
         monto_override=data.monto,
         cuenta_id_override=data.cuenta_id,
+        fecha_pago=data.fecha_pago,
     )
     await cache_delete_pattern(f"flujo:list:{user.id}")
     await cache_delete_pattern(f"saldos:*:{user.id}*")

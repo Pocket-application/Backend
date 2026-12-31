@@ -373,3 +373,88 @@ def test_calendar_includes_confirmed_and_pending_movements_without_duplicates(au
     assert cal["ingresos_programados_pendientes"] == 400000.0
     # Projected liquidity = 750,000 + 400,000 - 200,000 = 950,000
     assert cal["liquidez_proyectada"] == 950000.0
+
+
+def test_calendar_blocks_future_approval_and_accepts_fecha_pago_today(auth_client):
+    from datetime import timedelta
+    from core.timezone import today_local
+
+    hoy = today_local()
+    futuro = hoy + timedelta(days=5)
+
+    acc = auth_client.post(
+        "/cuentas/", json={"nombre": "Cuenta Futuro", "tipo": "banco", "saldo_inicial": 500000}
+    ).json()
+    cat_exp = auth_client.post(
+        "/categorias/", json={"nombre": "Cuota Futuro", "tipo_movimiento": "Egreso"}
+    ).json()
+
+    # Creating a future commitment with completado=True must fail with 400
+    bad_create = auth_client.post(
+        "/calendario/compromisos",
+        json={
+            "titulo": "Adelantado inválido",
+            "monto": 50000,
+            "tipo_movimiento": "Egreso",
+            "cuenta_id": acc["id"],
+            "categoria_id": cat_exp["id"],
+            "frecuencia": "unico",
+            "fecha_inicio": futuro.isoformat(),
+            "completado": True,
+        },
+    )
+    assert bad_create.status_code == 400
+    assert not any(
+        c["titulo"] == "Adelantado inválido"
+        for c in auth_client.get("/calendario/compromisos").json()
+    )
+
+    # Create future pending commitment
+    comp = auth_client.post(
+        "/calendario/compromisos",
+        json={
+            "titulo": "Cuota futura",
+            "monto": 100000,
+            "tipo_movimiento": "Egreso",
+            "cuenta_id": acc["id"],
+            "categoria_id": cat_exp["id"],
+            "frecuencia": "unico",
+            "fecha_inicio": futuro.isoformat(),
+            "completado": False,
+        },
+    ).json()
+
+    # Executing without fecha_pago (defaults to future fecha_programada) fails with 400
+    bad_exec_default = auth_client.post(
+        f"/calendario/compromisos/{comp['id']}/ejecutar",
+        json={"fecha_programada": futuro.isoformat()},
+    )
+    assert bad_exec_default.status_code == 400
+
+    # Executing with future fecha_pago fails with 400
+    bad_exec_future = auth_client.post(
+        f"/calendario/compromisos/{comp['id']}/ejecutar",
+        json={"fecha_programada": futuro.isoformat(), "fecha_pago": futuro.isoformat()},
+    )
+    assert bad_exec_future.status_code == 400
+
+    # Executing with fecha_pago = today succeeds, marks future occurrence paid, and records Flujo on today
+    ok_exec = auth_client.post(
+        f"/calendario/compromisos/{comp['id']}/ejecutar",
+        json={"fecha_programada": futuro.isoformat(), "fecha_pago": hoy.isoformat()},
+    )
+    assert ok_exec.status_code == 200
+    flujo_id = ok_exec.json()["flujo_id"]
+    assert flujo_id is not None
+
+    flujos = auth_client.get("/flujo/").json()
+    created_flujo = next(f for f in flujos if f["id"] == flujo_id)
+    assert created_flujo["fecha"] == hoy.isoformat()
+    assert created_flujo["estado"] == "Confirmado"
+
+    cal_futuro = auth_client.get(
+        f"/calendario/mes?year={futuro.year}&month={futuro.month}"
+    ).json()
+    occ = next(o for o in cal_futuro["ocurrencias"] if o["compromiso_id"] == comp["id"])
+    assert occ["estado"] == "Pagado"
+    assert occ["completado"] is True
