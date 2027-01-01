@@ -28,6 +28,13 @@ class CuentaBase(BaseModel):
     icono: str = "wallet"
     institucion: str | None = None
     activa: bool = True
+    dia_corte: int | None = Field(default=None, ge=1, le=31)
+    dia_pago: int | None = Field(default=None, ge=1, le=31)
+    tasa_mensual_default: Decimal = Field(default=Decimal("0"), ge=0, le=100)
+    tasa_ea_default: Decimal = Field(default=Decimal("0"), ge=0, le=1000)
+    cuota_manejo_mensual: Decimal = Field(default=Decimal("0"), ge=0)
+    comision_avance_default: Decimal = Field(default=Decimal("0"), ge=0)
+    ultimos_digitos: str | None = Field(default=None, max_length=4)
 
 
 class CuentaCreate(CuentaBase):
@@ -43,6 +50,13 @@ class CuentaUpdate(BaseModel):
     icono: str | None = None
     institucion: str | None = None
     activa: bool | None = None
+    dia_corte: int | None = Field(default=None, ge=1, le=31)
+    dia_pago: int | None = Field(default=None, ge=1, le=31)
+    tasa_mensual_default: Decimal | None = Field(default=None, ge=0, le=100)
+    tasa_ea_default: Decimal | None = Field(default=None, ge=0, le=1000)
+    cuota_manejo_mensual: Decimal | None = Field(default=None, ge=0)
+    comision_avance_default: Decimal | None = Field(default=None, ge=0)
+    ultimos_digitos: str | None = Field(default=None, max_length=4)
 
 
 class CuentaReconcileIn(BaseModel):
@@ -55,6 +69,10 @@ class CuentaOut(CuentaBase):
     saldo: float = 0.0
     deuda: float = 0.0
     utilizacion_pct: float | None = None
+    tasa_mensual_default: float = 0.0
+    tasa_ea_default: float = 0.0
+    cuota_manejo_mensual: float = 0.0
+    comision_avance_default: float = 0.0
 
     model_config = ConfigDict(from_attributes=True)
 

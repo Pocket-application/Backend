@@ -67,6 +67,18 @@ class MovimientoCalendarioOut(BaseModel):
     completado: bool
 
 
+class VencimientoTarjetaOut(BaseModel):
+    cuenta_id: int
+    cuenta_nombre: str
+    ultimos_digitos: str | None = None
+    periodo_fin: date
+    fecha_limite_pago: date
+    pago_minimo: float
+    pago_total: float
+    estado: str
+    tiene_ajuste_manual: bool = False
+
+
 class CalendarioMesOut(BaseModel):
     year: int
     month: int
@@ -77,6 +89,7 @@ class CalendarioMesOut(BaseModel):
     liquidez_proyectada: float
     ocurrencias: list[OcurrenciaOut]
     movimientos: list[MovimientoCalendarioOut] = []
+    vencimientos_tarjetas: list[VencimientoTarjetaOut] = []
 
 
 class EjecutarCompromisoIn(BaseModel):

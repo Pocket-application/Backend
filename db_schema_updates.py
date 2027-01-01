@@ -98,6 +98,89 @@ def ensure_pocket_schema(engine: Engine, schema: str = "finanzas") -> None:
         ALTER TABLE usuario_preferencias
             ADD COLUMN IF NOT EXISTS zona_horaria VARCHAR(64) NOT NULL DEFAULT 'America/Bogota'
         """,
+        # Credit cards: billing cycle, default rates, fees, and last 4 digits
+        """
+        ALTER TABLE cuentas
+            ADD COLUMN IF NOT EXISTS dia_corte INT NULL CHECK (dia_corte BETWEEN 1 AND 31),
+            ADD COLUMN IF NOT EXISTS dia_pago INT NULL CHECK (dia_pago BETWEEN 1 AND 31),
+            ADD COLUMN IF NOT EXISTS tasa_mensual_default NUMERIC(8,4) NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS tasa_ea_default NUMERIC(8,4) NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS cuota_manejo_mensual NUMERIC(14,2) NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS comision_avance_default NUMERIC(14,2) NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS ultimos_digitos VARCHAR(4) NULL
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS tarjeta_planes_cuotas (
+            id SERIAL PRIMARY KEY,
+            usuario_id VARCHAR(9) NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+            cuenta_id INT NOT NULL REFERENCES cuentas(id) ON DELETE CASCADE,
+            flujo_id INT NULL REFERENCES flujo(id) ON DELETE SET NULL,
+            numero_autorizacion VARCHAR(32) NULL,
+            descripcion TEXT NOT NULL,
+            tipo_operacion VARCHAR(16) NOT NULL DEFAULT 'compra' CHECK (tipo_operacion IN ('compra', 'avance')),
+            fecha_compra DATE NOT NULL,
+            valor_original NUMERIC(14,2) NOT NULL CHECK (valor_original > 0),
+            num_cuotas INT NOT NULL DEFAULT 1 CHECK (num_cuotas >= 1),
+            cuota_actual INT NOT NULL DEFAULT 0 CHECK (cuota_actual >= 0),
+            cuota_capital NUMERIC(14,2) NOT NULL CHECK (cuota_capital >= 0),
+            saldo_pendiente NUMERIC(14,2) NOT NULL CHECK (saldo_pendiente >= 0),
+            tasa_mensual NUMERIC(8,4) NOT NULL DEFAULT 0 CHECK (tasa_mensual >= 0),
+            tasa_ea NUMERIC(8,4) NOT NULL DEFAULT 0 CHECK (tasa_ea >= 0),
+            moneda_original VARCHAR(8) NULL,
+            valor_moneda_original NUMERIC(14,2) NULL,
+            activo BOOLEAN NOT NULL DEFAULT TRUE,
+            notas TEXT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_tarjeta_planes_usuario_cuenta ON tarjeta_planes_cuotas(usuario_id, cuenta_id)",
+        """
+        CREATE TABLE IF NOT EXISTS tarjeta_cortes (
+            id SERIAL PRIMARY KEY,
+            usuario_id VARCHAR(9) NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+            cuenta_id INT NOT NULL REFERENCES cuentas(id) ON DELETE CASCADE,
+            periodo_inicio DATE NOT NULL,
+            periodo_fin DATE NOT NULL,
+            fecha_limite_pago DATE NOT NULL,
+            pago_minimo_calculado NUMERIC(14,2) NOT NULL DEFAULT 0,
+            pago_total_calculado NUMERIC(14,2) NOT NULL DEFAULT 0,
+            pago_minimo_manual NUMERIC(14,2) NULL,
+            pago_total_manual NUMERIC(14,2) NULL,
+            intereses_corrientes NUMERIC(14,2) NULL,
+            intereses_mora NUMERIC(14,2) NOT NULL DEFAULT 0,
+            otros_cargos NUMERIC(14,2) NULL,
+            saldo_anterior NUMERIC(14,2) NOT NULL DEFAULT 0,
+            pagos_abonos NUMERIC(14,2) NOT NULL DEFAULT 0,
+            estado VARCHAR(20) NOT NULL DEFAULT 'proyectado' CHECK (estado IN ('proyectado', 'facturado', 'parcial', 'pagado')),
+            monto_pagado NUMERIC(14,2) NOT NULL DEFAULT 0,
+            fecha_pago_real DATE NULL,
+            origen VARCHAR(24) NOT NULL DEFAULT 'manual' CHECK (origen IN ('calculado', 'manual', 'extracto_pdf')),
+            notas TEXT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            UNIQUE (cuenta_id, periodo_fin)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_tarjeta_cortes_usuario_cuenta ON tarjeta_cortes(usuario_id, cuenta_id)",
+        """
+        CREATE TABLE IF NOT EXISTS tarjeta_pagos_vinculados (
+            id SERIAL PRIMARY KEY,
+            usuario_id VARCHAR(9) NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+            cuenta_id INT NOT NULL REFERENCES cuentas(id) ON DELETE CASCADE,
+            corte_id INT NULL REFERENCES tarjeta_cortes(id) ON DELETE SET NULL,
+            flujo_origen_id INT NOT NULL UNIQUE REFERENCES flujo(id) ON DELETE CASCADE,
+            flujo_abono_id INT NULL REFERENCES flujo(id) ON DELETE SET NULL,
+            plan_destino_id INT NULL REFERENCES tarjeta_planes_cuotas(id) ON DELETE SET NULL,
+            fecha DATE NOT NULL,
+            monto NUMERIC(14,2) NOT NULL CHECK (monto > 0),
+            monto_a_minimo NUMERIC(14,2) NOT NULL DEFAULT 0,
+            monto_a_capital NUMERIC(14,2) NOT NULL DEFAULT 0,
+            notas TEXT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_tarjeta_pagos_usuario_cuenta ON tarjeta_pagos_vinculados(usuario_id, cuenta_id)",
     ]
 
     with engine.begin() as conn:

@@ -39,9 +39,23 @@ class Settings(BaseSettings):
     redis_db: int = 0
     redis_ttl: int = 60 * 5
 
+    # --------------------------------------------------
+    # Gemini AI (optional; enables universal multi-bank statement parsing)
+    # --------------------------------------------------
+    gemini_api_key: str | None = None
+    gemini_model: str = "gemini-4-hydrogen"
+
+    # --------------------------------------------------
+    # Antigravity Bridge (optional; preferred isolated multi-bank parser)
+    # --------------------------------------------------
+    antigravity_bridge_url: str | None = None
+    antigravity_bridge_api_key: str | None = None
+    antigravity_bridge_model: str = "gemini-3.8-flash"
+
     model_config = SettingsConfigDict(
         env_file=".env",
         case_sensitive=False,
+        extra="ignore",
     )
 
 

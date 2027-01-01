@@ -46,6 +46,10 @@ class FlujoBase(BaseModel):
 
 class FlujoCreate(FlujoBase):
     hora: time | None = None
+    num_cuotas: int | None = Field(default=None, ge=1, le=120)
+    tasa_mensual: float | None = Field(default=None, ge=0, le=100)
+    sin_interes: bool = False
+    tipo_operacion_tarjeta: Literal["compra", "avance"] = "compra"
 
     @field_validator("hora", mode="before")
     @classmethod

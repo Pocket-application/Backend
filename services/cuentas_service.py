@@ -75,6 +75,13 @@ def serialize_cuenta(cuenta: Cuenta, saldo: float) -> dict:
         "saldo": round(saldo, 2),
         "deuda": deuda,
         "utilizacion_pct": utilizacion_pct,
+        "dia_corte": int(cuenta.dia_corte) if cuenta.dia_corte is not None else None,  # type: ignore[arg-type]
+        "dia_pago": int(cuenta.dia_pago) if cuenta.dia_pago is not None else None,  # type: ignore[arg-type]
+        "tasa_mensual_default": round(float(cuenta.tasa_mensual_default or 0), 4),
+        "tasa_ea_default": round(float(cuenta.tasa_ea_default or 0), 4),
+        "cuota_manejo_mensual": round(float(cuenta.cuota_manejo_mensual or 0), 2),
+        "comision_avance_default": round(float(cuenta.comision_avance_default or 0), 2),
+        "ultimos_digitos": cuenta.ultimos_digitos,
     }
 
 

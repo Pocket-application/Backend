@@ -211,6 +211,10 @@ def obtener_calendario_mes(db: Session, usuario_id: str, year: int, month: int) 
     total_pagado = round(total_pagado, 2)
     liquidez_proyectada = round(liquidez_actual + ing_pend - egr_pend, 2)
 
+    from services.tarjetas_service import obtener_vencimientos_mes
+
+    vencimientos_tarjetas = obtener_vencimientos_mes(db, usuario_id, year, month)
+
     return {
         "year": year,
         "month": month,
@@ -221,6 +225,7 @@ def obtener_calendario_mes(db: Session, usuario_id: str, year: int, month: int) 
         "liquidez_proyectada": liquidez_proyectada,
         "ocurrencias": ocurrencias,
         "movimientos": movimientos,
+        "vencimientos_tarjetas": vencimientos_tarjetas,
     }
 
 

@@ -1,6 +1,9 @@
+from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from database import DB_SCHEMA, engine
+from db_schema_updates import ensure_pocket_schema
 from middleware.logging import auditoria_middleware
 from routers import (
     auth,
@@ -13,9 +16,17 @@ from routers import (
     auditoria,
     calendario,
     reportes,
+    tarjetas,
 )
 
-app = FastAPI(title="Sistema Financiero")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    ensure_pocket_schema(engine, DB_SCHEMA)
+    yield
+
+
+app = FastAPI(title="Sistema Financiero", lifespan=lifespan)
 
 
 app.add_middleware(
@@ -47,6 +58,7 @@ app.include_router(saldos.router)
 app.include_router(auditoria.router)
 app.include_router(calendario.router)
 app.include_router(reportes.router)
+app.include_router(tarjetas.router)
 
 @app.get("/health")
 def health():

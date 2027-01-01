@@ -8,9 +8,12 @@ from sqlalchemy.orm import Session
 from core.cache import cache_delete_pattern
 from core.timezone import current_local_time, get_user_timezone, today_local
 from dependencies import CurrentUser, get_current_user, get_db
+from decimal import Decimal
 from models.categoria import Categoria
 from models.cuenta import Cuenta
 from models.flujo import Flujo
+from models.tarjeta import TarjetaPlanCuotas
+from services.tarjetas_service import tmv_to_ea
 from schemas.flujo import (
     FlujoBatchDeleteIn,
     FlujoBatchUpdateIn,
@@ -101,6 +104,42 @@ async def crear_movimiento(
     )
 
     db.add(movimiento)
+    db.flush()
+
+    if (
+        cuenta.tipo == "tarjeta_credito"
+        and data.tipo_movimiento == "Egreso"
+        and data.monto > 0
+        and (data.num_cuotas is not None or cuenta.dia_corte is not None)
+    ):
+        num_cuotas = data.num_cuotas or 1
+        if data.sin_interes or (num_cuotas == 1 and data.tasa_mensual is None):
+            tmv = 0.0
+        elif data.tasa_mensual is not None:
+            tmv = float(data.tasa_mensual)
+        else:
+            tmv = float(cuenta.tasa_mensual_default or 0)
+        monto_dec = Decimal(str(round(data.monto, 2)))
+        cuota_cap = (monto_dec / Decimal(num_cuotas)).quantize(Decimal("0.01"))
+        db.add(
+            TarjetaPlanCuotas(
+                usuario_id=user.id,
+                cuenta_id=data.cuenta_id,
+                flujo_id=movimiento.id,
+                descripcion=(data.descripcion or categoria.nombre or "Compra tarjeta").strip(),
+                tipo_operacion=data.tipo_operacion_tarjeta,
+                fecha_compra=data.fecha,
+                valor_original=monto_dec,
+                num_cuotas=num_cuotas,
+                cuota_actual=0,
+                cuota_capital=cuota_cap,
+                saldo_pendiente=monto_dec,
+                tasa_mensual=Decimal(str(round(tmv, 4))),
+                tasa_ea=Decimal(str(tmv_to_ea(tmv))),
+                activo=True,
+            )
+        )
+
     db.commit()
     db.refresh(movimiento)
 

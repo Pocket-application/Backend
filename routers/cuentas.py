@@ -21,6 +21,7 @@ from services.cuentas_service import (
     serialize_cuenta,
 )
 from services.icon_defaults import infer_account_icon
+from services.tarjetas_service import ea_to_tmv, tmv_to_ea
 
 router = APIRouter(prefix="/cuentas", tags=["Cuentas"])
 
@@ -46,6 +47,13 @@ async def crear_cuenta(
     ):
         raise HTTPException(status_code=400, detail="La cuenta ya existe")
 
+    tmv = Decimal(str(data.tasa_mensual_default or 0))
+    tea = Decimal(str(data.tasa_ea_default or 0))
+    if tmv > 0 and tea == 0:
+        tea = Decimal(str(tmv_to_ea(float(tmv))))
+    elif tea > 0 and tmv == 0:
+        tmv = Decimal(str(ea_to_tmv(float(tea))))
+
     resolved_icon = (data.icono or "").strip() or infer_account_icon(data.nombre, data.tipo)
     cuenta = Cuenta(
         nombre=data.nombre,
@@ -56,6 +64,13 @@ async def crear_cuenta(
         icono=resolved_icon,
         institucion=data.institucion,
         activa=data.activa,
+        dia_corte=data.dia_corte,
+        dia_pago=data.dia_pago,
+        tasa_mensual_default=tmv,
+        tasa_ea_default=tea,
+        cuota_manejo_mensual=data.cuota_manejo_mensual,
+        comision_avance_default=data.comision_avance_default,
+        ultimos_digitos=data.ultimos_digitos,
     )
 
     db.add(cuenta)
@@ -111,7 +126,12 @@ async def actualizar_cuenta(
     if not cuenta:
         raise HTTPException(status_code=404, detail="Cuenta no encontrada")
 
-    for field, value in data.model_dump(exclude_unset=True).items():
+    updates = data.model_dump(exclude_unset=True)
+    if "tasa_mensual_default" in updates and "tasa_ea_default" not in updates and updates["tasa_mensual_default"] is not None:
+        updates["tasa_ea_default"] = Decimal(str(tmv_to_ea(float(updates["tasa_mensual_default"]))))
+    elif "tasa_ea_default" in updates and "tasa_mensual_default" not in updates and updates["tasa_ea_default"] is not None:
+        updates["tasa_mensual_default"] = Decimal(str(ea_to_tmv(float(updates["tasa_ea_default"]))))
+    for field, value in updates.items():
         setattr(cuenta, field, value)
 
     db.commit()
