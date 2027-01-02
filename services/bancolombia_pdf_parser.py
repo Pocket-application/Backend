@@ -163,7 +163,41 @@ def parse_bancolombia_statement_text(full_text: str) -> dict:
     otros_cargos = _extract_money_after(r"\+\s*Otros cargos\s*\$?\s*([\d.,]+)", cop_text) or 0.0
     pagos_abonos = _extract_money_after(r"\(-\)\s*Pagos\s*/\s*abonos\s*\$?\s*([\d.,]+)", cop_text) or 0.0
 
-    # Default rate from "Compra 2 - 36 cuotas"
+    # Full interest rate table from "Tasas de Interés vigente"
+    rate_specs = [
+        ("compra_una_cuota", "Compra a una cuota", r"Compra\s+a\s+una\s+cuota\s+([\d.,]+)\s*%?\s+([\d.,]+)\s*%?"),
+        ("compra_cuotas", "Compra 2 - 36 cuotas", r"Compra\s*2\s*-\s*36\s*cuotas\s+([\d.,]+)\s*%?\s+([\d.,]+)\s*%?"),
+        ("compra_internacional", "Compra Internacional", r"Compra\s+Internacional\s+([\d.,]+)\s*%?\s+([\d.,]+)\s*%?"),
+        ("impuestos", "Impuestos", r"\bImpuestos\s+([\d.,]+)\s*%?\s+([\d.,]+)\s*%?"),
+        ("avances", "Avances", r"\bAvances\s+([\d.,]+)\s*%?\s+([\d.,]+)\s*%?"),
+        ("compra_internacional", "Avance Internacional", r"Avance\s+Internacional\s+([\d.,]+)\s*%?\s+([\d.,]+)\s*%?"),
+        ("mora", "Mora", r"\bMora\s+([\d.,]+)\s*%?\s+([\d.,]+)\s*%?"),
+    ]
+    tasas_interes: list[dict] = []
+    seen_rates: set[tuple[str, str]] = set()
+    for src_text in (cop_text, full_text):
+        for tipo, etiqueta, pattern in rate_specs:
+            rm = re.search(pattern, src_text, re.IGNORECASE)
+            if not rm:
+                continue
+            key = (tipo, etiqueta.lower())
+            if key in seen_rates:
+                continue
+            seen_rates.add(key)
+            tmv_r = max(0.0, _parse_rate(rm.group(1)))
+            tea_r = max(0.0, _parse_rate(rm.group(2)))
+            if tmv_r > 0 and tea_r <= 0:
+                tea_r = tmv_to_ea(tmv_r)
+            tasas_interes.append(
+                {
+                    "tipo": tipo,
+                    "etiqueta": etiqueta,
+                    "tasa_mensual": tmv_r,
+                    "tasa_ea": tea_r,
+                }
+            )
+
+    # Default rate from "Compra 2 - 36 cuotas" (or fallback to compra_internacional)
     tasa_mv_default = 0.0
     tasa_ea_default = 0.0
     rate_match = re.search(
@@ -174,6 +208,17 @@ def parse_bancolombia_statement_text(full_text: str) -> dict:
     if rate_match:
         tasa_mv_default = _parse_rate(rate_match.group(1))
         tasa_ea_default = _parse_rate(rate_match.group(2))
+    else:
+        preferred = next(
+            (r for r in tasas_interes if r["tipo"] == "compra_cuotas" and r["tasa_mensual"] > 0),
+            None,
+        ) or next(
+            (r for r in tasas_interes if r["tipo"] == "compra_internacional" and r["tasa_mensual"] > 0),
+            None,
+        )
+        if preferred is not None:
+            tasa_mv_default = preferred["tasa_mensual"]
+            tasa_ea_default = preferred["tasa_ea"]
 
     # Extract movement rows line by line
     movimientos: list[dict] = []
@@ -244,7 +289,7 @@ def parse_bancolombia_statement_text(full_text: str) -> dict:
                 "saldo_pendiente": round(saldo, 2),
                 "moneda_original": None,
                 "valor_moneda_original": None,
-                "incluir": saldo > 0.009,
+                "incluir": True,
                 "es_cargo_resumen": False,
             }
             movimientos.append(item)
@@ -314,6 +359,7 @@ def parse_bancolombia_statement_text(full_text: str) -> dict:
         "cuota_manejo_detectada": cuota_manejo_detectada,
         "tasa_mensual_default": tasa_mv_default,
         "tasa_ea_default": tasa_ea_default,
+        "tasas_interes": tasas_interes,
         "movimientos": movimientos,
         "advertencias": advertencias,
     }

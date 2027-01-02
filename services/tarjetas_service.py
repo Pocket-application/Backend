@@ -1,5 +1,7 @@
 import calendar
 import math
+import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -7,13 +9,19 @@ from decimal import Decimal
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
-from core.timezone import get_user_timezone, to_local_date, to_local_time, today_local
+from core.timezone import (
+    current_local_time,
+    get_user_timezone,
+    to_local_date,
+    to_local_time,
+    today_local,
+)
 from models.categoria import Categoria, TipoMovimientoEnum
 from models.cuenta import Cuenta
 from models.flujo import Flujo
 from models.tarjeta import TarjetaCorte, TarjetaPagoVinculado, TarjetaPlanCuotas
 from models.transferencia import Transferencia
-from services.cuentas_service import calcular_saldos_por_cuenta
+from services.cuentas_service import _get_or_create_categoria, calcular_saldos_por_cuenta
 
 
 def tmv_to_ea(tmv_pct: float) -> float:
@@ -412,6 +420,580 @@ def _simulate_cycles(
     return ciclos, fecha_libre, round(intereses_totales, 2)
 
 
+_VALID_RATE_TYPES = {
+    "compra_una_cuota",
+    "compra_cuotas",
+    "compra_internacional",
+    "avances",
+    "impuestos",
+    "mora",
+    "otra",
+}
+
+
+def normalize_tasas_interes(raw) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        etiqueta = str(item.get("etiqueta") or "").strip()[:80]
+        if not etiqueta:
+            continue
+        tipo = str(item.get("tipo") or "otra")
+        if tipo not in _VALID_RATE_TYPES:
+            tipo = "otra"
+        key = (tipo, etiqueta.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            tmv = max(0.0, round(float(item.get("tasa_mensual") or 0), 4))
+        except (TypeError, ValueError):
+            tmv = 0.0
+        try:
+            tea = max(0.0, round(float(item.get("tasa_ea") or 0), 4))
+        except (TypeError, ValueError):
+            tea = 0.0
+        if tmv > 0 and tea <= 0:
+            tea = tmv_to_ea(tmv)
+        elif tea > 0 and tmv <= 0:
+            tmv = ea_to_tmv(tea)
+        out.append(
+            {
+                "tipo": tipo,
+                "etiqueta": etiqueta,
+                "tasa_mensual": tmv,
+                "tasa_ea": tea,
+            }
+        )
+    return out
+
+
+def resolve_default_rate_for_operation(
+    cuenta: Cuenta, tipo_operacion: str, num_cuotas: int
+) -> tuple[float, float]:
+    rates = normalize_tasas_interes(cuenta.tasas_interes_detalle)
+    def_mv = round(float(cuenta.tasa_mensual_default or 0), 4)
+    def_ea = round(float(cuenta.tasa_ea_default or 0), 4)
+    if def_mv > 0 and def_ea <= 0:
+        def_ea = tmv_to_ea(def_mv)
+
+    if tipo_operacion == "avance":
+        match = next((r for r in rates if r["tipo"] == "avances" and r["tasa_mensual"] > 0), None)
+        if match:
+            return match["tasa_mensual"], match["tasa_ea"]
+        return def_mv, def_ea
+
+    if num_cuotas <= 1:
+        match = next((r for r in rates if r["tipo"] == "compra_una_cuota"), None)
+        if match:
+            return match["tasa_mensual"], match["tasa_ea"]
+        return 0.0, 0.0
+
+    match = next((r for r in rates if r["tipo"] == "compra_cuotas" and r["tasa_mensual"] > 0), None)
+    if match:
+        return match["tasa_mensual"], match["tasa_ea"]
+    return def_mv, def_ea
+
+
+def registrar_compra_tarjeta(
+    db: Session,
+    usuario_id: str,
+    cuenta: Cuenta,
+    data,
+) -> dict:
+    cid = int(cuenta.id)  # type: ignore[arg-type]
+    user_tz = get_user_timezone(db, usuario_id)
+    if data.registrar_en_flujo and data.fecha > today_local(user_tz):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No se pueden registrar compras confirmadas con fecha futura",
+        )
+
+    desc = data.descripcion.strip()
+    monto_dec = Decimal(str(round(float(data.monto), 2)))
+    num_cuotas = max(1, int(data.num_cuotas))
+    cuota_capital = (monto_dec / Decimal(num_cuotas)).quantize(Decimal("0.01"))
+
+    if data.sin_interes:
+        tmv, tea = 0.0, 0.0
+    elif data.tasa_mensual is not None:
+        tmv = round(float(data.tasa_mensual), 4)
+        tea = round(float(data.tasa_ea), 4) if data.tasa_ea is not None else tmv_to_ea(tmv)
+    elif data.tasa_ea is not None:
+        tea = round(float(data.tasa_ea), 4)
+        tmv = ea_to_tmv(tea)
+    else:
+        tmv, tea = resolve_default_rate_for_operation(cuenta, data.tipo_operacion, num_cuotas)
+
+    flujo = None
+    if data.registrar_en_flujo:
+        if data.categoria_id is not None:
+            cat = (
+                db.query(Categoria)
+                .filter(Categoria.id == data.categoria_id, Categoria.usuario_id == usuario_id)
+                .first()
+            )
+            if not cat:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Categoría no encontrada",
+                )
+        else:
+            cat = _get_or_create_categoria(db, usuario_id, "Compras", "Egreso")
+
+        flujo = Flujo(
+            usuario_id=usuario_id,
+            fecha=data.fecha,
+            hora=current_local_time(user_tz),
+            descripcion=desc,
+            categoria_id=int(cat.id),  # type: ignore[arg-type]
+            cuenta_id=cid,
+            tipo_movimiento=TipoMovimientoEnum("Egreso"),
+            tipo_egreso=data.tipo_egreso,
+            estado="Confirmado",
+            monto=monto_dec,
+        )
+        db.add(flujo)
+        db.flush()
+
+    plan = TarjetaPlanCuotas(
+        usuario_id=usuario_id,
+        cuenta_id=cid,
+        flujo_id=int(flujo.id) if flujo is not None else None,  # type: ignore[arg-type]
+        descripcion=desc,
+        tipo_operacion=data.tipo_operacion,
+        fecha_compra=data.fecha,
+        valor_original=monto_dec,
+        num_cuotas=num_cuotas,
+        cuota_actual=0,
+        cuota_capital=cuota_capital,
+        saldo_pendiente=monto_dec,
+        tasa_mensual=Decimal(str(round(tmv, 4))),
+        tasa_ea=Decimal(str(round(tea, 4))),
+        moneda_original=data.moneda_original.strip().upper()[:8] if data.moneda_original else None,
+        valor_moneda_original=data.valor_moneda_original,
+        activo=True,
+        notas=data.notas.strip() if data.notas else None,
+    )
+    db.add(plan)
+    db.commit()
+    db.refresh(plan)
+
+    interes_primer_mes = round(float(monto_dec) * (tmv / 100.0), 2)
+    cuota_mensual_est = round(float(cuota_capital) + interes_primer_mes, 2)
+    return {
+        "flujo_id": int(flujo.id) if flujo is not None else None,  # type: ignore[arg-type]
+        "plan": serialize_plan(plan),
+        "cuota_mensual_estimada": cuota_mensual_est,
+        "interes_primer_mes_estimado": interes_primer_mes,
+    }
+
+
+_MERCHANT_ALIASES: list[tuple[str, ...]] = [
+    ("amazon", "amzn", "kindle", "prime video"),
+    ("mercadolibre", "mercado libre", "mercpago", "mercado pago", "meli"),
+    ("anthropic", "claude"),
+    ("openai", "chatgpt"),
+    ("aliexpress", "ali express", "alibaba"),
+    ("temu",),
+    ("shein",),
+    ("hbomax", "hbo max", "hbo"),
+    ("google", "play store"),
+    ("apple", "icloud", "app store"),
+    ("netflix",),
+    ("spotify",),
+    ("disney",),
+    ("uber",),
+    ("rappi",),
+    ("falabella", "linio"),
+    ("unidrogas",),
+]
+
+
+def _normalize_match_text(value: str | None) -> str:
+    nfkd = unicodedata.normalize("NFKD", value or "")
+    stripped = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    return re.sub(r"\s+", " ", stripped).strip().lower()
+
+
+def _share_merchant_signal(a: str | None, b: str | None) -> bool:
+    na = _normalize_match_text(a)
+    nb = _normalize_match_text(b)
+    if not na or not nb:
+        return False
+    for group in _MERCHANT_ALIASES:
+        if any(kw in na for kw in group) and any(kw in nb for kw in group):
+            return True
+    stop = {"compra", "pago", "tarjeta", "cuota", "cuotas", "sub", "com", "col", "colombia", "web", "app", "usd", "cop", "sucursal", "virtual"}
+    ta = {t for t in re.split(r"[^a-z0-9]+", na) if len(t) >= 3 and t not in stop}
+    tb = {t for t in re.split(r"[^a-z0-9]+", nb) if len(t) >= 3 and t not in stop}
+    return bool(ta & tb)
+
+
+def _find_matching_plan(
+    existing_plans: list[TarjetaPlanCuotas],
+    matched_ids: set[int],
+    item,
+) -> TarjetaPlanCuotas | None:
+    unmatched = [p for p in existing_plans if int(p.id) not in matched_ids]  # type: ignore[arg-type]
+    if not unmatched:
+        return None
+
+    item_val = float(item.valor_original)
+    item_date: date = item.fecha_compra
+
+    # 1. Exact authorization code within ±5 days
+    if item.numero_autorizacion:
+        auth = item.numero_autorizacion.strip()
+        for p in unmatched:
+            if p.numero_autorizacion and p.numero_autorizacion.strip() == auth:
+                if abs((p.fecha_compra - item_date).days) <= 5:  # type: ignore[operator]
+                    return p
+
+    # 2. Exact normalized description + exact date + near-exact amount
+    item_norm = _normalize_match_text(item.descripcion)
+    val_tol_strict = max(50.0, item_val * 0.01)
+    for p in unmatched:
+        if (
+            _normalize_match_text(str(p.descripcion)) == item_norm
+            and p.fecha_compra == item_date
+            and abs(float(p.valor_original) - item_val) <= val_tol_strict
+        ):
+            return p
+
+    # 3. Fuzzy match for manually recorded purchases (no authorization code yet)
+    val_tol_fuzzy = max(500.0, item_val * 0.05)
+    best: tuple[int, float, TarjetaPlanCuotas] | None = None
+    for p in unmatched:
+        if p.numero_autorizacion is not None:
+            continue
+        day_diff = abs((p.fecha_compra - item_date).days)  # type: ignore[operator]
+        if day_diff > 4:
+            continue
+        amt_diff = abs(float(p.valor_original) - item_val)
+        if amt_diff > val_tol_fuzzy:
+            continue
+        has_signal = _share_merchant_signal(str(p.descripcion), item.descripcion)
+        exact_amt_close_date = amt_diff <= 1.0 and day_diff <= 2
+        if not (has_signal or exact_amt_close_date):
+            continue
+        score = (0 if has_signal else 1, day_diff + amt_diff / max(1.0, item_val))
+        if best is None or (score[0], score[1]) < (best[0], best[1]):
+            best = (score[0], score[1], p)
+
+    return best[2] if best is not None else None
+
+
+def _find_matching_egreso_flujo(
+    flujos: list[Flujo],
+    used_flujo_ids: set[int],
+    fecha: date,
+    monto: float,
+) -> Flujo | None:
+    tol = max(500.0, monto * 0.05)
+    best: tuple[int, float, Flujo] | None = None
+    for f in flujos:
+        fid = int(f.id)  # type: ignore[arg-type]
+        if fid in used_flujo_ids:
+            continue
+        day_diff = abs((f.fecha - fecha).days)  # type: ignore[operator]
+        if day_diff > 4:
+            continue
+        amt_diff = abs(float(f.monto) - monto)
+        if amt_diff > tol:
+            continue
+        if best is None or (day_diff, amt_diff) < (best[0], best[1]):
+            best = (day_diff, amt_diff, f)
+    return best[2] if best is not None else None
+
+
+def confirmar_extracto_tarjeta(
+    db: Session,
+    usuario_id: str,
+    cuenta: Cuenta,
+    data,
+) -> dict:
+    cid = int(cuenta.id)  # type: ignore[arg-type]
+    user_tz = get_user_timezone(db, usuario_id)
+    today = today_local(user_tz)
+
+    config_actualizada = False
+    if data.actualizar_config_tarjeta:
+        cuenta.dia_corte = data.periodo_fin.day
+        cuenta.dia_pago = data.fecha_limite_pago.day
+        if data.ultimos_digitos:
+            cuenta.ultimos_digitos = data.ultimos_digitos
+        if data.cupo_total is not None and data.cupo_total > 0:
+            cuenta.cupo_credito = data.cupo_total
+        if data.cuota_manejo_mensual is not None:
+            cuenta.cuota_manejo_mensual = data.cuota_manejo_mensual
+        if data.entidad and data.entidad.strip().lower() != "desconocida" and not cuenta.institucion:
+            cuenta.institucion = data.entidad.strip()[:80]
+        if data.tasas_interes:
+            cuenta.tasas_interes_detalle = [item.model_dump() for item in data.tasas_interes]
+        if data.tasa_mensual_default is not None and data.tasa_mensual_default > 0:
+            cuenta.tasa_mensual_default = data.tasa_mensual_default
+            cuenta.tasa_ea_default = (
+                data.tasa_ea_default
+                if data.tasa_ea_default is not None and data.tasa_ea_default > 0
+                else Decimal(str(tmv_to_ea(float(data.tasa_mensual_default))))
+            )
+        elif data.tasas_interes:
+            std_rate = next(
+                (r for r in data.tasas_interes if r.tipo == "compra_cuotas" and r.tasa_mensual > 0),
+                None,
+            ) or next(
+                (r for r in data.tasas_interes if r.tipo == "compra_internacional" and r.tasa_mensual > 0),
+                None,
+            )
+            if std_rate is not None:
+                cuenta.tasa_mensual_default = Decimal(str(round(std_rate.tasa_mensual, 4)))
+                cuenta.tasa_ea_default = Decimal(
+                    str(
+                        round(std_rate.tasa_ea, 4)
+                        if std_rate.tasa_ea > 0
+                        else tmv_to_ea(std_rate.tasa_mensual)
+                    )
+                )
+        config_actualizada = True
+
+    periodo_inicio = data.periodo_inicio or (data.periodo_fin - timedelta(days=29))
+    corte = (
+        db.query(TarjetaCorte)
+        .filter(
+            TarjetaCorte.usuario_id == usuario_id,
+            TarjetaCorte.cuenta_id == cid,
+            TarjetaCorte.periodo_fin == data.periodo_fin,
+        )
+        .first()
+    )
+    if corte is None:
+        corte = TarjetaCorte(
+            usuario_id=usuario_id,
+            cuenta_id=cid,
+            periodo_inicio=periodo_inicio,
+            periodo_fin=data.periodo_fin,
+            fecha_limite_pago=data.fecha_limite_pago,
+            origen="extracto_pdf",
+        )
+        db.add(corte)
+        db.flush()
+
+    corte.periodo_inicio = periodo_inicio
+    corte.fecha_limite_pago = data.fecha_limite_pago
+    corte.pago_minimo_calculado = data.pago_minimo
+    corte.pago_total_calculado = data.pago_total
+    corte.pago_minimo_manual = data.pago_minimo if data.usar_montos_extracto_como_manual else None
+    corte.pago_total_manual = data.pago_total if data.usar_montos_extracto_como_manual else None
+    corte.saldo_anterior = data.saldo_anterior
+    corte.intereses_corrientes = data.intereses_corrientes
+    corte.intereses_mora = data.intereses_mora
+    corte.otros_cargos = data.otros_cargos
+    corte.pagos_abonos = data.pagos_abonos
+    corte.origen = "extracto_pdf"
+
+    pagado_prev = float(corte.monto_pagado or 0)
+    pago_total_f = float(data.pago_total)
+    pago_min_f = float(data.pago_minimo)
+    if (
+        pago_total_f <= 0.009
+        or pagado_prev >= pago_total_f - 0.01
+        or (pago_min_f > 0.009 and pagado_prev >= pago_min_f - 0.01)
+    ):
+        corte.estado = "pagado"
+    elif pagado_prev > 0.009:
+        corte.estado = "parcial"
+    else:
+        corte.estado = "facturado"
+
+    if data.notas is not None:
+        corte.notas = data.notas
+
+    existing_plans = (
+        db.query(TarjetaPlanCuotas)
+        .filter(
+            TarjetaPlanCuotas.usuario_id == usuario_id,
+            TarjetaPlanCuotas.cuenta_id == cid,
+        )
+        .all()
+    )
+    matched_ids: set[int] = set()
+
+    egreso_flujos: list[Flujo] = []
+    used_flujo_ids: set[int] = {
+        int(p.flujo_id) for p in existing_plans if p.flujo_id is not None  # type: ignore[arg-type]
+    }
+    if data.crear_flujos_faltantes:
+        egreso_flujos = (
+            db.query(Flujo)
+            .filter(
+                Flujo.usuario_id == usuario_id,
+                Flujo.cuenta_id == cid,
+                Flujo.tipo_movimiento == "Egreso",
+                Flujo.fecha >= periodo_inicio - timedelta(days=5),
+                Flujo.fecha <= data.periodo_fin + timedelta(days=5),
+            )
+            .all()
+        )
+
+    planes_creados = 0
+    planes_actualizados = 0
+    planes_cerrados = 0
+    flujos_creados = 0
+    default_compra_cat: Categoria | None = None
+
+    for item in data.movimientos:
+        if not item.incluir or item.es_cargo_resumen:
+            continue
+
+        existing = _find_matching_plan(existing_plans, matched_ids, item)
+
+        tmv = round(item.tasa_mensual, 4)
+        tea = round(item.tasa_ea, 4) if item.tasa_ea else tmv_to_ea(tmv)
+        saldo = max(0.0, round(item.saldo_pendiente, 2))
+        activo = saldo > 0.009
+        cuota_act = min(item.cuota_actual, item.num_cuotas)
+        valor_dec = Decimal(str(round(item.valor_original, 2)))
+
+        if existing is not None:
+            was_active = bool(existing.activo)
+            was_manual = existing.numero_autorizacion is None
+
+            existing.cuota_actual = cuota_act
+            existing.num_cuotas = item.num_cuotas
+            existing.cuota_capital = Decimal(str(round(item.cuota_capital, 2)))
+            existing.saldo_pendiente = Decimal(str(saldo))
+            existing.tasa_mensual = Decimal(str(tmv))
+            existing.tasa_ea = Decimal(str(tea))
+            existing.activo = activo
+            existing.tipo_operacion = item.tipo_operacion
+            if item.numero_autorizacion and not existing.numero_autorizacion:
+                existing.numero_autorizacion = item.numero_autorizacion
+            if item.moneda_original:
+                existing.moneda_original = item.moneda_original
+            if item.valor_moneda_original is not None:
+                existing.valor_moneda_original = Decimal(str(round(item.valor_moneda_original, 2)))
+
+            if was_manual:
+                existing.fecha_compra = item.fecha_compra
+                existing.valor_original = valor_dec
+                if existing.flujo_id is not None:
+                    linked_flujo = (
+                        db.query(Flujo)
+                        .filter(Flujo.id == existing.flujo_id, Flujo.usuario_id == usuario_id)
+                        .first()
+                    )
+                    if linked_flujo is not None:
+                        linked_flujo.monto = valor_dec
+                        if item.fecha_compra <= today:
+                            linked_flujo.fecha = item.fecha_compra
+
+            matched_ids.add(int(existing.id))  # type: ignore[arg-type]
+            if was_active and not activo:
+                planes_cerrados += 1
+            else:
+                planes_actualizados += 1
+            plan_ref = existing
+        else:
+            plan = TarjetaPlanCuotas(
+                usuario_id=usuario_id,
+                cuenta_id=cid,
+                numero_autorizacion=item.numero_autorizacion,
+                descripcion=item.descripcion.strip(),
+                tipo_operacion=item.tipo_operacion,
+                fecha_compra=item.fecha_compra,
+                valor_original=valor_dec,
+                num_cuotas=item.num_cuotas,
+                cuota_actual=cuota_act,
+                cuota_capital=Decimal(str(round(item.cuota_capital, 2))),
+                saldo_pendiente=Decimal(str(saldo)),
+                tasa_mensual=Decimal(str(tmv)),
+                tasa_ea=Decimal(str(tea)),
+                moneda_original=item.moneda_original,
+                valor_moneda_original=(
+                    Decimal(str(round(item.valor_moneda_original, 2)))
+                    if item.valor_moneda_original is not None
+                    else None
+                ),
+                activo=activo,
+            )
+            db.add(plan)
+            db.flush()
+            existing_plans.append(plan)
+            matched_ids.add(int(plan.id))  # type: ignore[arg-type]
+            planes_creados += 1
+            plan_ref = plan
+
+        if (
+            data.crear_flujos_faltantes
+            and plan_ref.flujo_id is None
+            and periodo_inicio <= item.fecha_compra <= data.periodo_fin
+            and item.fecha_compra <= today
+        ):
+            found_flujo = _find_matching_egreso_flujo(
+                egreso_flujos,
+                used_flujo_ids,
+                item.fecha_compra,
+                float(item.valor_original),
+            )
+            if found_flujo is not None:
+                fid = int(found_flujo.id)  # type: ignore[arg-type]
+                plan_ref.flujo_id = fid
+                used_flujo_ids.add(fid)
+            else:
+                if default_compra_cat is None:
+                    default_compra_cat = _get_or_create_categoria(
+                        db, usuario_id, "Compras", "Egreso"
+                    )
+                new_flujo = Flujo(
+                    usuario_id=usuario_id,
+                    fecha=item.fecha_compra,
+                    hora=current_local_time(user_tz),
+                    descripcion=item.descripcion.strip(),
+                    categoria_id=int(default_compra_cat.id),  # type: ignore[arg-type]
+                    cuenta_id=cid,
+                    tipo_movimiento=TipoMovimientoEnum("Egreso"),
+                    tipo_egreso="Variable",
+                    estado="Confirmado",
+                    monto=valor_dec,
+                )
+                db.add(new_flujo)
+                db.flush()
+                nfid = int(new_flujo.id)  # type: ignore[arg-type]
+                plan_ref.flujo_id = nfid
+                egreso_flujos.append(new_flujo)
+                used_flujo_ids.add(nfid)
+                flujos_creados += 1
+
+    if data.reconciliar_saldos and (len(data.movimientos) > 0 or pago_total_f <= 0.009):
+        for sp in existing_plans:
+            sp_id = int(sp.id)  # type: ignore[arg-type]
+            if (
+                bool(sp.activo)
+                and sp.fecha_compra <= data.periodo_fin  # type: ignore[operator]
+                and sp_id not in matched_ids
+            ):
+                sp.saldo_pendiente = Decimal("0")
+                sp.cuota_actual = sp.num_cuotas
+                sp.activo = False
+                planes_cerrados += 1
+
+    db.commit()
+    db.refresh(corte)
+    return {
+        "corte_id": int(corte.id),  # type: ignore[arg-type]
+        "planes_creados": planes_creados,
+        "planes_actualizados": planes_actualizados,
+        "planes_cerrados": planes_cerrados,
+        "flujos_creados": flujos_creados,
+        "config_actualizada": config_actualizada,
+    }
+
+
 def build_tarjeta_resumen(
     db: Session,
     usuario_id: str,
@@ -476,6 +1058,7 @@ def build_tarjeta_resumen(
         "pago_minimo_estimado": next_cycle["pago_minimo_efectivo"] if next_cycle else 0.0,
         "pago_total_estimado": next_cycle["pago_total_efectivo"] if next_cycle else 0.0,
         "tiene_ajuste_manual": next_cycle["tiene_ajuste_manual"] if next_cycle else False,
+        "tasas_interes": normalize_tasas_interes(cuenta.tasas_interes_detalle),
     }
 
 

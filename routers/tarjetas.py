@@ -1,3 +1,4 @@
+import hashlib
 import logging
 from datetime import timedelta
 from decimal import Decimal
@@ -6,7 +7,7 @@ import anyio
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Security, UploadFile, status
 from sqlalchemy.orm import Session
 
-from core.cache import cache_delete_pattern
+from core.cache import cache_delete_pattern, cache_get, cache_set
 from core.settings import settings
 from dependencies import CurrentUser, get_current_user, get_db
 from models.cuenta import Cuenta
@@ -22,10 +23,14 @@ from schemas.tarjeta import (
     PlanCuotasCreate,
     PlanCuotasOut,
     PlanCuotasUpdate,
+    RegistrarCompraTarjetaIn,
+    RegistrarCompraTarjetaOut,
     RegistrarPagoTarjetaIn,
     RegistrarPagoTarjetaOut,
     SimulacionIn,
     SimulacionOut,
+    SugerirInteresIn,
+    SugerirInteresOut,
     TarjetaConfigUpdate,
     TarjetaDetalleOut,
     TarjetaResumenOut,
@@ -40,14 +45,17 @@ from services.gemini_statement_parser import (
     parse_statement_with_bridge,
     parse_statement_with_gemini,
 )
+from services.tarjetas_ai_service import sugerir_interes_compra
 from services.tarjetas_service import (
     build_tarjeta_resumen,
     calcular_fechas_ciclo,
+    confirmar_extracto_tarjeta,
     desvincular_pago_tarjeta,
     ea_to_tmv,
     get_credit_card_or_404,
     listar_flujos_candidatos,
     obtener_detalle_tarjeta,
+    registrar_compra_tarjeta,
     registrar_pago_tarjeta,
     serialize_corte,
     serialize_plan,
@@ -116,6 +124,14 @@ async def actualizar_config_tarjeta(
         updates["tasa_mensual_default"] = Decimal(
             str(ea_to_tmv(float(updates["tasa_ea_default"])))
         )
+
+    if "tasas_interes" in updates:
+        tasas_val = updates.pop("tasas_interes")
+        if tasas_val is not None:
+            cuenta.tasas_interes_detalle = [
+                item.model_dump() if hasattr(item, "model_dump") else dict(item)
+                for item in tasas_val
+            ]
 
     for field, value in updates.items():
         setattr(cuenta, field, value)
@@ -361,6 +377,64 @@ def simular_tarjeta(
     )
 
 
+@router.post("/{cuenta_id}/sugerir-interes", response_model=SugerirInteresOut)
+async def sugerir_interes_endpoint(
+    cuenta_id: int,
+    data: SugerirInteresIn,
+    user: CurrentUser = Security(get_current_user),
+    db: Session = Depends(get_db),
+):
+    cuenta = get_credit_card_or_404(db, user.id, cuenta_id)
+    key_raw = (
+        f"{data.descripcion.strip().lower()}|{data.num_cuotas}|{data.tipo_operacion}|"
+        f"{data.idioma}|{cuenta.tasa_mensual_default}|{len(cuenta.tasas_interes_detalle or [])}"
+    )
+    key_hash = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:16]
+    cache_key = f"tarjetas:ai_rate:{user.id}:{cuenta_id}:{key_hash}"
+    cached = await cache_get(cache_key)
+    if cached:
+        return cached
+
+    planes = (
+        db.query(TarjetaPlanCuotas)
+        .filter(
+            TarjetaPlanCuotas.usuario_id == user.id,
+            TarjetaPlanCuotas.cuenta_id == cuenta_id,
+        )
+        .order_by(TarjetaPlanCuotas.fecha_compra.desc())
+        .limit(40)
+        .all()
+    )
+    result = await anyio.to_thread.run_sync(
+        lambda: sugerir_interes_compra(
+            cuenta,
+            planes,
+            descripcion=data.descripcion,
+            num_cuotas=data.num_cuotas,
+            tipo_operacion=data.tipo_operacion,
+            monto=float(data.monto) if data.monto is not None else None,
+            idioma=data.idioma,
+        )
+    )
+    ttl = 300 if result.get("origen") in ("antigravity_bridge", "gemini") else 60
+    await cache_set(cache_key, result, ttl=ttl)
+    return result
+
+
+@router.post("/{cuenta_id}/compras", response_model=RegistrarCompraTarjetaOut)
+async def registrar_compra_tarjeta_endpoint(
+    cuenta_id: int,
+    data: RegistrarCompraTarjetaIn,
+    user: CurrentUser = Security(get_current_user),
+    db: Session = Depends(get_db),
+):
+    cuenta = get_credit_card_or_404(db, user.id, cuenta_id)
+    result = registrar_compra_tarjeta(db, user.id, cuenta, data)
+    await cache_delete_pattern(f"flujo:list:{user.id}")
+    await cache_delete_pattern(f"saldos:*:{user.id}*")
+    return result
+
+
 @router.post("/{cuenta_id}/registrar-pago", response_model=RegistrarPagoTarjetaOut)
 async def pagar_tarjeta(
     cuenta_id: int,
@@ -545,172 +619,7 @@ async def confirmar_extracto_pdf(
     db: Session = Depends(get_db),
 ):
     cuenta = get_credit_card_or_404(db, user.id, cuenta_id)
-    cid = int(cuenta.id)  # type: ignore[arg-type]
-
-    config_actualizada = False
-    if data.actualizar_config_tarjeta:
-        cuenta.dia_corte = data.periodo_fin.day
-        cuenta.dia_pago = data.fecha_limite_pago.day
-        if data.ultimos_digitos:
-            cuenta.ultimos_digitos = data.ultimos_digitos
-        if data.cupo_total is not None and data.cupo_total > 0:
-            cuenta.cupo_credito = data.cupo_total
-        if data.cuota_manejo_mensual is not None:
-            cuenta.cuota_manejo_mensual = data.cuota_manejo_mensual
-        if data.tasa_mensual_default is not None:
-            cuenta.tasa_mensual_default = data.tasa_mensual_default
-            cuenta.tasa_ea_default = (
-                data.tasa_ea_default
-                if data.tasa_ea_default is not None
-                else Decimal(str(tmv_to_ea(float(data.tasa_mensual_default))))
-            )
-        config_actualizada = True
-
-    periodo_inicio = data.periodo_inicio or (data.periodo_fin - timedelta(days=29))
-    corte = (
-        db.query(TarjetaCorte)
-        .filter(
-            TarjetaCorte.usuario_id == user.id,
-            TarjetaCorte.cuenta_id == cid,
-            TarjetaCorte.periodo_fin == data.periodo_fin,
-        )
-        .first()
-    )
-    if corte is None:
-        corte = TarjetaCorte(
-            usuario_id=user.id,
-            cuenta_id=cid,
-            periodo_inicio=periodo_inicio,
-            periodo_fin=data.periodo_fin,
-            fecha_limite_pago=data.fecha_limite_pago,
-            origen="extracto_pdf",
-        )
-        db.add(corte)
-        db.flush()
-
-    corte.periodo_inicio = periodo_inicio
-    corte.fecha_limite_pago = data.fecha_limite_pago
-    corte.pago_minimo_calculado = data.pago_minimo
-    corte.pago_total_calculado = data.pago_total
-    corte.pago_minimo_manual = data.pago_minimo if data.usar_montos_extracto_como_manual else None
-    corte.pago_total_manual = data.pago_total if data.usar_montos_extracto_como_manual else None
-    corte.saldo_anterior = data.saldo_anterior
-    corte.intereses_corrientes = data.intereses_corrientes
-    corte.intereses_mora = data.intereses_mora
-    corte.otros_cargos = data.otros_cargos
-    corte.pagos_abonos = data.pagos_abonos
-    corte.estado = "facturado"
-    corte.origen = "extracto_pdf"
-    if data.notas is not None:
-        corte.notas = data.notas
-
-    planes_creados = 0
-    planes_actualizados = 0
-    planes_cerrados = 0
-    seen_ids: set[int] = set()
-
-    for item in data.movimientos:
-        if not item.incluir or item.es_cargo_resumen:
-            continue
-
-        existing = None
-        if item.numero_autorizacion:
-            existing = (
-                db.query(TarjetaPlanCuotas)
-                .filter(
-                    TarjetaPlanCuotas.usuario_id == user.id,
-                    TarjetaPlanCuotas.cuenta_id == cid,
-                    TarjetaPlanCuotas.numero_autorizacion == item.numero_autorizacion,
-                    TarjetaPlanCuotas.fecha_compra == item.fecha_compra,
-                    TarjetaPlanCuotas.valor_original == Decimal(str(round(item.valor_original, 2))),
-                )
-                .first()
-            )
-        if existing is None:
-            existing = (
-                db.query(TarjetaPlanCuotas)
-                .filter(
-                    TarjetaPlanCuotas.usuario_id == user.id,
-                    TarjetaPlanCuotas.cuenta_id == cid,
-                    TarjetaPlanCuotas.descripcion == item.descripcion.strip(),
-                    TarjetaPlanCuotas.fecha_compra == item.fecha_compra,
-                    TarjetaPlanCuotas.valor_original == Decimal(str(round(item.valor_original, 2))),
-                )
-                .first()
-            )
-
-        tmv = round(item.tasa_mensual, 4)
-        tea = round(item.tasa_ea, 4) if item.tasa_ea else tmv_to_ea(tmv)
-        saldo = max(0.0, round(item.saldo_pendiente, 2))
-        activo = saldo > 0.009
-
-        if existing is not None:
-            existing.cuota_actual = min(item.cuota_actual, item.num_cuotas)
-            existing.num_cuotas = item.num_cuotas
-            existing.cuota_capital = Decimal(str(round(item.cuota_capital, 2)))
-            existing.saldo_pendiente = Decimal(str(saldo))
-            existing.tasa_mensual = Decimal(str(tmv))
-            existing.tasa_ea = Decimal(str(tea))
-            existing.activo = activo
-            if item.moneda_original:
-                existing.moneda_original = item.moneda_original
-            if item.valor_moneda_original is not None:
-                existing.valor_moneda_original = Decimal(str(round(item.valor_moneda_original, 2)))
-            seen_ids.add(int(existing.id))  # type: ignore[arg-type]
-            planes_actualizados += 1
-        else:
-            plan = TarjetaPlanCuotas(
-                usuario_id=user.id,
-                cuenta_id=cid,
-                numero_autorizacion=item.numero_autorizacion,
-                descripcion=item.descripcion.strip(),
-                tipo_operacion=item.tipo_operacion,
-                fecha_compra=item.fecha_compra,
-                valor_original=Decimal(str(round(item.valor_original, 2))),
-                num_cuotas=item.num_cuotas,
-                cuota_actual=min(item.cuota_actual, item.num_cuotas),
-                cuota_capital=Decimal(str(round(item.cuota_capital, 2))),
-                saldo_pendiente=Decimal(str(saldo)),
-                tasa_mensual=Decimal(str(tmv)),
-                tasa_ea=Decimal(str(tea)),
-                moneda_original=item.moneda_original,
-                valor_moneda_original=(
-                    Decimal(str(round(item.valor_moneda_original, 2)))
-                    if item.valor_moneda_original is not None
-                    else None
-                ),
-                activo=activo,
-            )
-            db.add(plan)
-            db.flush()
-            seen_ids.add(int(plan.id))  # type: ignore[arg-type]
-            planes_creados += 1
-
-    if data.reconciliar_saldos and seen_ids:
-        stale_plans = (
-            db.query(TarjetaPlanCuotas)
-            .filter(
-                TarjetaPlanCuotas.usuario_id == user.id,
-                TarjetaPlanCuotas.cuenta_id == cid,
-                TarjetaPlanCuotas.activo.is_(True),
-                TarjetaPlanCuotas.fecha_compra <= data.periodo_fin,
-                ~TarjetaPlanCuotas.id.in_(seen_ids),
-            )
-            .all()
-        )
-        for sp in stale_plans:
-            sp.saldo_pendiente = Decimal("0")
-            sp.cuota_actual = sp.num_cuotas
-            sp.activo = False
-            planes_cerrados += 1
-
-    db.commit()
-    db.refresh(corte)
+    result = confirmar_extracto_tarjeta(db, user.id, cuenta, data)
+    await cache_delete_pattern(f"flujo:list:{user.id}")
     await cache_delete_pattern(f"saldos:*:{user.id}*")
-    return {
-        "corte_id": int(corte.id),  # type: ignore[arg-type]
-        "planes_creados": planes_creados,
-        "planes_actualizados": planes_actualizados,
-        "planes_cerrados": planes_cerrados,
-        "config_actualizada": config_actualizada,
-    }
+    return result

@@ -1,4 +1,5 @@
-from sqlalchemy import Boolean, Column, ForeignKey, Integer, Numeric, String, UniqueConstraint
+from sqlalchemy import Boolean, Column, ForeignKey, Integer, Numeric, String, UniqueConstraint, text
+from sqlalchemy.dialects.postgresql import JSONB
 
 from database import Base
 
@@ -26,6 +27,12 @@ class Cuenta(Base):
     cuota_manejo_mensual = Column(Numeric(14, 2), nullable=False, default=0)
     comision_avance_default = Column(Numeric(14, 2), nullable=False, default=0)
     ultimos_digitos = Column(String(4), nullable=True)
+    tasas_interes_detalle = Column(
+        JSONB,
+        nullable=False,
+        server_default=text("'[]'::jsonb"),
+        default=list,
+    )
 
     __table_args__ = (
         UniqueConstraint("usuario_id", "nombre", name="uq_usuario_cuenta"),

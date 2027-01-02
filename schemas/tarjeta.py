@@ -8,6 +8,22 @@ TipoOperacionTarjeta = Literal["compra", "avance"]
 EstadoCorteTarjeta = Literal["proyectado", "facturado", "parcial", "pagado"]
 OrigenCorteTarjeta = Literal["calculado", "manual", "extracto_pdf"]
 ModoPagoTarjeta = Literal["minimo", "total", "personalizado"]
+TipoTasaTarjeta = Literal[
+    "compra_una_cuota",
+    "compra_cuotas",
+    "compra_internacional",
+    "avances",
+    "impuestos",
+    "mora",
+    "otra",
+]
+
+
+class TasaInteresTarjeta(BaseModel):
+    tipo: TipoTasaTarjeta = "otra"
+    etiqueta: str = Field(min_length=1, max_length=80)
+    tasa_mensual: float = Field(ge=0, le=100)
+    tasa_ea: float = Field(ge=0, le=1000)
 
 
 class TarjetaConfigUpdate(BaseModel):
@@ -19,6 +35,7 @@ class TarjetaConfigUpdate(BaseModel):
     cuota_manejo_mensual: Decimal | None = Field(default=None, ge=0)
     comision_avance_default: Decimal | None = Field(default=None, ge=0)
     ultimos_digitos: str | None = Field(default=None, max_length=4)
+    tasas_interes: list[TasaInteresTarjeta] | None = None
 
 
 class PlanCuotasCreate(BaseModel):
@@ -170,6 +187,7 @@ class TarjetaResumenOut(BaseModel):
     pago_minimo_estimado: float = 0.0
     pago_total_estimado: float = 0.0
     tiene_ajuste_manual: bool = False
+    tasas_interes: list[TasaInteresTarjeta] = []
 
 
 class FlujoCandidatoTarjetaOut(BaseModel):
@@ -307,11 +325,13 @@ class ExtractoPreviewOut(BaseModel):
     cuota_manejo_detectada: float = 0.0
     tasa_mensual_default: float = 0.0
     tasa_ea_default: float = 0.0
+    tasas_interes: list[TasaInteresTarjeta] = []
     movimientos: list[ExtractoPreviewItem] = []
     advertencias: list[str] = []
 
 
 class ExtractoConfirmIn(BaseModel):
+    entidad: str | None = Field(default=None, max_length=80)
     ultimos_digitos: str | None = Field(default=None, max_length=4)
     cupo_total: Decimal | None = Field(default=None, ge=0)
     periodo_inicio: date | None = None
@@ -327,9 +347,11 @@ class ExtractoConfirmIn(BaseModel):
     cuota_manejo_mensual: Decimal | None = Field(default=None, ge=0)
     tasa_mensual_default: Decimal | None = Field(default=None, ge=0, le=100)
     tasa_ea_default: Decimal | None = Field(default=None, ge=0, le=1000)
+    tasas_interes: list[TasaInteresTarjeta] = []
     actualizar_config_tarjeta: bool = True
     reconciliar_saldos: bool = True
     usar_montos_extracto_como_manual: bool = False
+    crear_flujos_faltantes: bool = False
     movimientos: list[ExtractoPreviewItem] = []
     notas: str | None = None
 
@@ -339,4 +361,51 @@ class ExtractoConfirmOut(BaseModel):
     planes_creados: int
     planes_actualizados: int
     planes_cerrados: int
+    flujos_creados: int = 0
     config_actualizada: bool
+
+
+class SugerirInteresIn(BaseModel):
+    descripcion: str = Field(min_length=1, max_length=240)
+    num_cuotas: int = Field(default=1, ge=1, le=120)
+    tipo_operacion: TipoOperacionTarjeta = "compra"
+    monto: Decimal | None = Field(default=None, gt=0)
+    idioma: Literal["es", "en"] = "es"
+
+
+class SugerirInteresOut(BaseModel):
+    tasa_mensual_sugerida: float
+    tasa_ea_sugerida: float
+    sin_interes: bool
+    cuotas_sugeridas: int | None = None
+    categoria_tasa: str
+    plataforma_detectada: str | None = None
+    es_plataforma_online: bool = False
+    confianza: Literal["alta", "media", "baja"]
+    explicacion: str
+    advertencia: str | None = None
+    origen: Literal["antigravity_bridge", "gemini", "reglas"]
+
+
+class RegistrarCompraTarjetaIn(BaseModel):
+    descripcion: str = Field(min_length=1, max_length=240)
+    monto: Decimal = Field(gt=0)
+    fecha: date
+    num_cuotas: int = Field(default=1, ge=1, le=120)
+    tipo_operacion: TipoOperacionTarjeta = "compra"
+    tasa_mensual: Decimal | None = Field(default=None, ge=0, le=100)
+    tasa_ea: Decimal | None = Field(default=None, ge=0, le=1000)
+    sin_interes: bool = False
+    categoria_id: int | None = None
+    tipo_egreso: Literal["Fijo", "Variable"] = "Variable"
+    registrar_en_flujo: bool = True
+    moneda_original: str | None = Field(default=None, max_length=8)
+    valor_moneda_original: Decimal | None = Field(default=None, ge=0)
+    notas: str | None = Field(default=None, max_length=500)
+
+
+class RegistrarCompraTarjetaOut(BaseModel):
+    flujo_id: int | None = None
+    plan: PlanCuotasOut
+    cuota_mensual_estimada: float
+    interes_primer_mes_estimado: float

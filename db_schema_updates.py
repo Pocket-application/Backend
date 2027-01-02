@@ -181,6 +181,11 @@ def ensure_pocket_schema(engine: Engine, schema: str = "finanzas") -> None:
         )
         """,
         "CREATE INDEX IF NOT EXISTS idx_tarjeta_pagos_usuario_cuenta ON tarjeta_pagos_vinculados(usuario_id, cuenta_id)",
+        # Credit cards: full interest-rate table extracted from statements
+        """
+        ALTER TABLE cuentas
+            ADD COLUMN IF NOT EXISTS tasas_interes_detalle JSONB NOT NULL DEFAULT '[]'::jsonb
+        """,
     ]
 
     with engine.begin() as conn:

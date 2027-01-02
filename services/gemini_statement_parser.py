@@ -87,6 +87,21 @@ class _GeminiMovementItem(BaseModel):
     es_cargo_resumen: bool = False
 
 
+class _GeminiInterestRateItem(BaseModel):
+    tipo: Literal[
+        "compra_una_cuota",
+        "compra_cuotas",
+        "compra_internacional",
+        "avances",
+        "impuestos",
+        "mora",
+        "otra",
+    ] = "otra"
+    etiqueta: str
+    tasa_mensual: float = 0.0
+    tasa_ea: float = 0.0
+
+
 class _GeminiStatementPayload(BaseModel):
     entidad: str = "Desconocida"
     ultimos_digitos: str | None = None
@@ -109,6 +124,7 @@ class _GeminiStatementPayload(BaseModel):
     cuota_manejo_detectada: float = 0.0
     tasa_mensual_default: float = 0.0
     tasa_ea_default: float = 0.0
+    tasas_interes: list[_GeminiInterestRateItem] = []
     movimientos: list[_GeminiMovementItem] = []
     advertencias: list[str] = []
 
@@ -123,7 +139,18 @@ Reglas estrictas:
 4. Tasas de interés:
    - tasa_mensual en porcentaje mensual vencido (MV), ej. 2.1594 para 2,1594% MV.
    - tasa_ea en porcentaje efectivo anual (EA), ej. 29.2230 para 29,2230% EA.
-   - Si una compra es a 1 cuota o sin interés (0%), usa tasa_mensual = 0 y tasa_ea = 0.
+   - Extrae TODAS las filas de la tabla "Tasas de Interés vigente" (o sección equivalente del banco: Bancolombia, Nu, Davivienda, BBVA, RappiCard, Scotiabank, Falabella, Banco de Bogotá, etc.) en el arreglo `tasas_interes`.
+   - Mapea cada fila al campo `tipo`:
+     * "compra_una_cuota" (ej. Compra a una cuota / 1 cuota)
+     * "compra_cuotas" (ej. Compra 2 - 36 cuotas / compras diferidas / compras nacionales)
+     * "compra_internacional" (ej. Compra Internacional / Avance Internacional / moneda extranjera)
+     * "avances" (ej. Avances en efectivo / Avance Internacional)
+     * "impuestos" (ej. Impuestos)
+     * "mora" (ej. Mora / Interés de mora)
+     * "otra" para cualquier otra categoría relevante.
+   - Conserva en `etiqueta` el nombre exacto de la categoría en el extracto (ej. "Compra 2 - 36 cuotas").
+   - Coloca en `tasa_mensual_default` y `tasa_ea_default` la tasa estándar de financiación de compras a cuotas (`compra_cuotas`, o si no existe `compra_internacional`).
+   - En cada movimiento, si es a 1 cuota o sin interés (0%), usa tasa_mensual = 0 y tasa_ea = 0.
 5. Si el extracto tiene una sección en dólares (USD) con saldo 0 y otra sección en moneda local (COP), prioriza los datos y movimientos de la sección con saldo real (normalmente COP). Si una compra en moneda local provino de una transacción en USD, pon moneda_original="USD" y valor_moneda_original con el valor original en USD.
 6. En movimientos:
    - Incluye compras, avances, y cargos/abonos del período.
@@ -179,6 +206,58 @@ def _normalize_payload(payload: _GeminiStatementPayload) -> dict[str, Any]:
     elif tasa_ea_def > 0 and tasa_mv_def <= 0:
         tasa_mv_def = _ea_to_tmv(tasa_ea_def)
 
+    normalized_rates: list[dict[str, Any]] = []
+    seen_rates: set[tuple[str, str]] = set()
+    for r in payload.tasas_interes:
+        etiqueta = (r.etiqueta or "").strip()[:80]
+        if not etiqueta:
+            continue
+        key = (r.tipo, etiqueta.lower())
+        if key in seen_rates:
+            continue
+        seen_rates.add(key)
+        tmv_r = max(0.0, round(float(r.tasa_mensual or 0.0), 4))
+        tea_r = max(0.0, round(float(r.tasa_ea or 0.0), 4))
+        if tmv_r > 0 and tea_r <= 0:
+            tea_r = _tmv_to_ea(tmv_r)
+        elif tea_r > 0 and tmv_r <= 0:
+            tmv_r = _ea_to_tmv(tea_r)
+        normalized_rates.append(
+            {
+                "tipo": r.tipo,
+                "etiqueta": etiqueta,
+                "tasa_mensual": tmv_r,
+                "tasa_ea": tea_r,
+            }
+        )
+
+    if tasa_mv_def <= 0 and normalized_rates:
+        preferred = next(
+            (r for r in normalized_rates if r["tipo"] == "compra_cuotas" and r["tasa_mensual"] > 0),
+            None,
+        ) or next(
+            (r for r in normalized_rates if r["tipo"] == "compra_internacional" and r["tasa_mensual"] > 0),
+            None,
+        )
+        if preferred is not None:
+            tasa_mv_def = preferred["tasa_mensual"]
+            tasa_ea_def = preferred["tasa_ea"]
+    elif not normalized_rates and tasa_mv_def > 0:
+        normalized_rates = [
+            {
+                "tipo": "compra_una_cuota",
+                "etiqueta": "Compra a una cuota",
+                "tasa_mensual": 0.0,
+                "tasa_ea": 0.0,
+            },
+            {
+                "tipo": "compra_cuotas",
+                "etiqueta": "Compra a cuotas",
+                "tasa_mensual": tasa_mv_def,
+                "tasa_ea": tasa_ea_def,
+            },
+        ]
+
     movimientos: list[dict[str, Any]] = []
     for item in payload.movimientos:
         fecha_compra = _parse_iso_date(item.fecha_compra)
@@ -202,7 +281,7 @@ def _normalize_payload(payload: _GeminiStatementPayload) -> dict[str, Any]:
         elif tea > 0 and tmv <= 0:
             tmv = _ea_to_tmv(tea)
 
-        incluir = (not item.es_cargo_resumen) and (saldo_pendiente > 0.009)
+        incluir = not item.es_cargo_resumen
         desc = (item.descripcion or "").strip() or "Movimiento"
 
         movimientos.append(
@@ -251,6 +330,7 @@ def _normalize_payload(payload: _GeminiStatementPayload) -> dict[str, Any]:
         "cuota_manejo_detectada": _non_neg(payload.cuota_manejo_detectada),
         "tasa_mensual_default": tasa_mv_def,
         "tasa_ea_default": tasa_ea_def,
+        "tasas_interes": normalized_rates,
         "movimientos": movimientos,
         "advertencias": [str(a).strip() for a in payload.advertencias if str(a).strip()],
     }

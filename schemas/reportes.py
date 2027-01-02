@@ -1,3 +1,4 @@
+from datetime import date
 from typing import Literal
 
 from pydantic import BaseModel
@@ -123,3 +124,36 @@ class ReportesResumenOut(BaseModel):
     por_dia_semana: list[DiaSemanaItem] = []
     por_cuenta: list[CuentaFlujoResumenItem] = []
     top_gastos: list[TopGastoItem] = []
+
+
+SeccionReporte = Literal[
+    "kpis",
+    "flujo_caja",
+    "evolucion_patrimonio",
+    "por_categoria",
+    "fijos_vs_variables",
+    "por_dia_semana",
+    "por_cuenta",
+    "top_gastos",
+]
+
+
+class AnalizarSeccionReportesIn(BaseModel):
+    seccion: SeccionReporte
+    fecha_inicio: date
+    fecha_fin: date
+    tipo_movimiento: str | None = None
+    cuenta_id: int | None = None
+    categoria_id: int | None = None
+    idioma: Literal["es", "en"] = "es"
+    forzar_regeneracion: bool = False
+
+
+class AnalizarSeccionReportesOut(BaseModel):
+    seccion: SeccionReporte
+    titulo: str
+    explicacion: str
+    puntos_clave: list[str]
+    recomendaciones: list[str]
+    origen: Literal["antigravity_bridge", "gemini", "reglas"]
+    en_cache: bool = False

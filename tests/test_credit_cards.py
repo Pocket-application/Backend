@@ -764,3 +764,485 @@ def test_extracto_preview_antigravity_bridge_priority_and_fallback(auth_client, 
     assert res_fb_local.status_code == 200
     assert res_fb_local.json()["entidad"] == "Bancolombia"
     assert any("respaldo" in w for w in res_fb_local.json()["advertencias"])
+
+
+def test_statement_extracts_and_persists_interest_rates(auth_client):
+    sample_with_rates = """
+Tarjeta: ************0346
+Información de la Tarjeta *0346
+Moneda: PESOS
+Periodo facturado
+16 nov - 15 dic. 2026
+Pagar antes de:
+ene. 04, 2027
+Pago Total: $ 500.000,00
+Pago mínimo: $ 100.000,00
+Tasas de Interés vigente
+Compra a una cuota 0.0000% 0.0000%
+Compra 2 - 36 cuotas 2.1594% 29.2230%
+Compra Internacional 2.1594% 29.2230%
+Impuestos 2.1594% 29.2230%
+Avances 2.1594% 29.2230%
+Mora 2.1594% 29.2230%
+"""
+    parsed = parse_bancolombia_statement_text(sample_with_rates)
+    tipos = {r["tipo"] for r in parsed["tasas_interes"]}
+    assert {
+        "compra_una_cuota",
+        "compra_cuotas",
+        "compra_internacional",
+        "impuestos",
+        "avances",
+        "mora",
+    }.issubset(tipos)
+
+    card = auth_client.post(
+        "/cuentas/",
+        json={"nombre": "Visa Tasas", "tipo": "tarjeta_credito", "cupo_credito": 4600000},
+    ).json()
+
+    confirm = auth_client.post(
+        f"/tarjetas/{card['id']}/extracto/confirmar",
+        json={
+            "entidad": "Bancolombia",
+            "ultimos_digitos": "0346",
+            "cupo_total": 4600000,
+            "periodo_inicio": "2026-11-16",
+            "periodo_fin": "2026-12-15",
+            "fecha_limite_pago": "2027-01-04",
+            "pago_total": 500000,
+            "pago_minimo": 100000,
+            "tasas_interes": parsed["tasas_interes"],
+            "actualizar_config_tarjeta": True,
+            "reconciliar_saldos": False,
+            "movimientos": [],
+        },
+    )
+    assert confirm.status_code == 200
+    assert confirm.json()["config_actualizada"] is True
+
+    listing = auth_client.get("/tarjetas/").json()
+    matched = next(c for c in listing if c["cuenta_id"] == card["id"])
+    assert len(matched["tasas_interes"]) == len(parsed["tasas_interes"])
+    assert matched["tasa_mensual_default"] == 2.1594
+    assert matched["institucion"] == "Bancolombia"
+
+    detail = auth_client.get(f"/tarjetas/{card['id']}").json()
+    assert len(detail["tarjeta"]["tasas_interes"]) == len(parsed["tasas_interes"])
+
+
+def test_sugerir_interes_bridge_no_pii_and_rules_fallback(auth_client, client, monkeypatch):
+    import json
+    from services import tarjetas_ai_service
+
+    card = auth_client.post(
+        "/cuentas/",
+        json={
+            "nombre": "Visa IA",
+            "tipo": "tarjeta_credito",
+            "institucion": "Bancolombia",
+            "ultimos_digitos": "9876",
+            "cupo_credito": 5000000,
+            "tasa_mensual_default": 2.1594,
+            "tasa_ea_default": 29.223,
+        },
+    ).json()
+
+    auth_client.put(
+        f"/tarjetas/{card['id']}/config",
+        json={
+            "tasas_interes": [
+                {"tipo": "compra_una_cuota", "etiqueta": "Compra a una cuota", "tasa_mensual": 0.0, "tasa_ea": 0.0},
+                {"tipo": "compra_cuotas", "etiqueta": "Compra 2 - 36 cuotas", "tasa_mensual": 2.1594, "tasa_ea": 29.223},
+                {"tipo": "compra_internacional", "etiqueta": "Compra Internacional", "tasa_mensual": 2.1594, "tasa_ea": 29.223},
+                {"tipo": "avances", "etiqueta": "Avances", "tasa_mensual": 2.1594, "tasa_ea": 29.223},
+            ]
+        },
+    )
+
+    # Seed historical Mercado Libre 0% plan and an auth code to ensure PII never leaks
+    auth_client.post(
+        f"/tarjetas/{card['id']}/planes",
+        json={
+            "descripcion": "MERCPAGO MERCADOLIBRE",
+            "tipo_operacion": "compra",
+            "fecha_compra": "2026-10-25",
+            "valor_original": 183942,
+            "num_cuotas": 3,
+            "cuota_actual": 2,
+            "tasa_mensual": 0,
+            "numero_autorizacion": "SECRET_AUTH_77",
+        },
+    )
+
+    captured_prompt = ""
+
+    def _fake_bridge(prompt: str) -> str:
+        nonlocal captured_prompt
+        captured_prompt = prompt
+        return json.dumps(
+            {
+                "tasa_mensual_sugerida": 2.1594,
+                "tasa_ea_sugerida": 29.223,
+                "sin_interes": False,
+                "cuotas_sugeridas": None,
+                "categoria_tasa": "Compra Internacional",
+                "plataforma_detectada": "Amazon",
+                "es_plataforma_online": True,
+                "confianza": "alta",
+                "explicacion": "Las compras en Amazon diferidas usan tu tasa vigente de 2.1594% MV.",
+                "advertencia": "Verifica si se facturó en USD.",
+            }
+        )
+
+    monkeypatch.setattr(tarjetas_ai_service.settings, "antigravity_bridge_url", "http://bridge:8008")
+    monkeypatch.setattr(tarjetas_ai_service.settings, "gemini_api_key", None)
+    monkeypatch.setattr(tarjetas_ai_service, "_call_bridge", _fake_bridge)
+
+    res_ai = auth_client.post(
+        f"/tarjetas/{card['id']}/sugerir-interes",
+        json={"descripcion": "Amazon audífonos Sony", "num_cuotas": 3, "tipo_operacion": "compra", "monto": 350000},
+    )
+    assert res_ai.status_code == 200
+    body = res_ai.json()
+    assert body["origen"] == "antigravity_bridge"
+    assert body["plataforma_detectada"] == "Amazon"
+    assert body["es_plataforma_online"] is True
+    assert body["tasa_mensual_sugerida"] == 2.1594
+    assert "@" not in captured_prompt
+    assert "TST" not in captured_prompt
+    assert "9876" not in captured_prompt
+    assert "SECRET_AUTH_77" not in captured_prompt
+
+    # Rules fallback checks
+    def _boom(prompt: str) -> str:
+        raise RuntimeError("bridge down")
+
+    monkeypatch.setattr(tarjetas_ai_service, "_call_bridge", _boom)
+
+    # Mercado Libre 3 cuotas -> 0% from history
+    ml = auth_client.post(
+        f"/tarjetas/{card['id']}/sugerir-interes",
+        json={"descripcion": "Mercado Libre monitor", "num_cuotas": 3, "tipo_operacion": "compra"},
+    ).json()
+    assert ml["origen"] == "reglas"
+    assert ml["sin_interes"] is True
+    assert ml["tasa_mensual_sugerida"] == 0.0
+    assert ml["plataforma_detectada"] == "Mercado Libre"
+    assert ml["advertencia"]
+
+    # Temu 1 cuota -> 0% with international USD warning
+    temu = auth_client.post(
+        f"/tarjetas/{card['id']}/sugerir-interes",
+        json={"descripcion": "Temu accesorios", "num_cuotas": 1, "tipo_operacion": "compra"},
+    ).json()
+    assert temu["origen"] == "reglas"
+    assert temu["sin_interes"] is True
+    assert temu["plataforma_detectada"] == "Temu"
+    assert temu["advertencia"] and "USD" in temu["advertencia"]
+
+    # Cash advance -> card's avances rate
+    adv = auth_client.post(
+        f"/tarjetas/{card['id']}/sugerir-interes",
+        json={"descripcion": "Avance efectivo", "num_cuotas": 12, "tipo_operacion": "avance"},
+    ).json()
+    assert adv["origen"] == "reglas"
+    assert adv["sin_interes"] is False
+    assert adv["tasa_mensual_sugerida"] == 2.1594
+
+
+def test_sugerir_interes_requires_auth(client):
+    unauth = client.post(
+        "/tarjetas/1/sugerir-interes",
+        json={"descripcion": "Amazon test", "num_cuotas": 1},
+    )
+    assert unauth.status_code in (401, 403)
+
+
+def test_registrar_compra_tarjeta_with_and_without_flow_and_future_block(auth_client):
+    today = today_local()
+    tomorrow = today + timedelta(days=1)
+
+    card = auth_client.post(
+        "/cuentas/",
+        json={
+            "nombre": "Visa Compras",
+            "tipo": "tarjeta_credito",
+            "cupo_credito": 4600000,
+            "dia_corte": 15,
+            "dia_pago": 4,
+            "tasa_mensual_default": 2.1594,
+        },
+    ).json()
+
+    # 1. Purchase registered in both plans and Flujos
+    res1 = auth_client.post(
+        f"/tarjetas/{card['id']}/compras",
+        json={
+            "descripcion": "Amazon teclado mecánico",
+            "monto": 300000,
+            "fecha": today.isoformat(),
+            "num_cuotas": 3,
+            "tipo_operacion": "compra",
+            "tasa_mensual": 2.1594,
+            "sin_interes": False,
+            "registrar_en_flujo": True,
+        },
+    )
+    assert res1.status_code == 200
+    body1 = res1.json()
+    assert body1["flujo_id"] is not None
+    assert body1["plan"]["cuota_capital"] == 100000.0
+    assert body1["plan"]["saldo_pendiente"] == 300000.0
+    assert body1["interes_primer_mes_estimado"] == round(300000 * 0.021594, 2)
+    assert body1["cuota_mensual_estimada"] == round(100000 + 300000 * 0.021594, 2)
+
+    # 2. Purchase without Flujos entry
+    res2 = auth_client.post(
+        f"/tarjetas/{card['id']}/compras",
+        json={
+            "descripcion": "AliExpress funda",
+            "monto": 100000,
+            "fecha": today.isoformat(),
+            "num_cuotas": 2,
+            "tipo_operacion": "compra",
+            "sin_interes": True,
+            "registrar_en_flujo": False,
+        },
+    )
+    assert res2.status_code == 200
+    assert res2.json()["flujo_id"] is None
+    assert res2.json()["plan"]["tasa_mensual"] == 0.0
+
+    # Card summary reflects both plans and only the first purchase as accounting debt
+    summary = next(c for c in auth_client.get("/tarjetas/").json() if c["cuenta_id"] == card["id"])
+    assert summary["deuda_planes"] == 400000.0
+    assert summary["deuda_contable"] == 300000.0
+
+    # 3. Future date blocked when registrar_en_flujo=True
+    bad = auth_client.post(
+        f"/tarjetas/{card['id']}/compras",
+        json={
+            "descripcion": "Compra futura",
+            "monto": 50000,
+            "fecha": tomorrow.isoformat(),
+            "num_cuotas": 1,
+            "registrar_en_flujo": True,
+        },
+    )
+    assert bad.status_code == 400
+
+
+def test_statement_import_reconciles_manual_purchases_finished_plans_unexecuted_and_missing_flows(
+    auth_client,
+):
+    card = auth_client.post(
+        "/cuentas/",
+        json={
+            "nombre": "Visa Reconcilia",
+            "tipo": "tarjeta_credito",
+            "cupo_credito": 4600000,
+            "dia_corte": 15,
+            "dia_pago": 4,
+            "tasa_mensual_default": 2.1594,
+        },
+    ).json()
+
+    # 1. Manual purchase with friendly title & slight USD/posting-date difference (no auth code)
+    manual = auth_client.post(
+        f"/tarjetas/{card['id']}/compras",
+        json={
+            "descripcion": "Claude suscripción",
+            "monto": 73000,
+            "fecha": "2026-11-29",
+            "num_cuotas": 1,
+            "tipo_operacion": "compra",
+            "sin_interes": True,
+            "registrar_en_flujo": True,
+        },
+    )
+    assert manual.status_code == 200
+    manual_flujo_id = manual.json()["flujo_id"]
+    manual_plan_id = manual.json()["plan"]["id"]
+
+    # 2. Previously active plan that finishes on this statement (1/2 -> 2/2, saldo 0)
+    unidrogas = auth_client.post(
+        f"/tarjetas/{card['id']}/planes",
+        json={
+            "numero_autorizacion": "082935",
+            "descripcion": "UNIDROGAS",
+            "tipo_operacion": "compra",
+            "fecha_compra": "2026-11-10",
+            "valor_original": 103800,
+            "num_cuotas": 2,
+            "cuota_actual": 1,
+            "cuota_capital": 51900,
+            "saldo_pendiente": 51900,
+            "tasa_mensual": 2.1594,
+        },
+    ).json()
+
+    # 3. Manual purchase that was cancelled / never posted -> absent from PDF -> should close
+    auth_client.post(
+        f"/tarjetas/{card['id']}/planes",
+        json={
+            "descripcion": "Compra cancelada",
+            "tipo_operacion": "compra",
+            "fecha_compra": "2026-12-05",
+            "valor_original": 250000,
+            "num_cuotas": 3,
+            "cuota_actual": 0,
+            "cuota_capital": 83333.33,
+            "saldo_pendiente": 250000,
+            "tasa_mensual": 2.1594,
+        },
+    )
+
+    statement_payload = {
+        "entidad": "Bancolombia",
+        "ultimos_digitos": "0346",
+        "cupo_total": 4600000,
+        "periodo_inicio": "2026-11-16",
+        "periodo_fin": "2026-12-15",
+        "fecha_limite_pago": "2027-01-04",
+        "pago_total": 120000,
+        "pago_minimo": 60000,
+        "actualizar_config_tarjeta": True,
+        "reconciliar_saldos": True,
+        "crear_flujos_faltantes": True,
+        "movimientos": [
+            # Matches manual "Claude suscripción" fuzzily & updates auth, cuotas, rate, saldo, valor, and Flujo
+            {
+                "numero_autorizacion": "065917",
+                "fecha_compra": "2026-11-30",
+                "descripcion": "ANTHROPIC* CLAUDE SUB",
+                "tipo_operacion": "compra",
+                "valor_original": 73343.87,
+                "cuota_actual": 1,
+                "num_cuotas": 36,
+                "cuota_capital": 2037.33,
+                "tasa_mensual": 2.1003,
+                "tasa_ea": 28.3288,
+                "saldo_pendiente": 71306.54,
+                "moneda_original": "USD",
+                "valor_moneda_original": 20.0,
+                "incluir": True,
+                "es_cargo_resumen": False,
+            },
+            # Finishing installment (saldo 0) closes UNIDROGAS
+            {
+                "numero_autorizacion": "082935",
+                "fecha_compra": "2026-11-10",
+                "descripcion": "UNIDROGAS",
+                "tipo_operacion": "compra",
+                "valor_original": 103800,
+                "cuota_actual": 2,
+                "num_cuotas": 2,
+                "cuota_capital": 51900,
+                "tasa_mensual": 2.1594,
+                "tasa_ea": 29.223,
+                "saldo_pendiente": 0.0,
+                "incluir": True,
+                "es_cargo_resumen": False,
+            },
+            # Unrecorded 1/1 purchase from current billing period -> creates plan + 1 missing Flujo
+            {
+                "numero_autorizacion": "085133",
+                "fecha_compra": "2026-11-28",
+                "descripcion": "DLO*HELP.HBOMAX.COM",
+                "tipo_operacion": "compra",
+                "valor_original": 30900,
+                "cuota_actual": 1,
+                "num_cuotas": 1,
+                "cuota_capital": 30900,
+                "tasa_mensual": 0.0,
+                "tasa_ea": 0.0,
+                "saldo_pendiente": 0.0,
+                "incluir": True,
+                "es_cargo_resumen": False,
+            },
+            # Previous-period purchase -> creates plan ONLY (no extra Flujo)
+            {
+                "numero_autorizacion": "010689",
+                "fecha_compra": "2026-10-25",
+                "descripcion": "AMAZON COM",
+                "tipo_operacion": "compra",
+                "valor_original": 196122,
+                "cuota_actual": 2,
+                "num_cuotas": 3,
+                "cuota_capital": 65374,
+                "tasa_mensual": 2.1003,
+                "tasa_ea": 28.3288,
+                "saldo_pendiente": 56400.29,
+                "incluir": True,
+                "es_cargo_resumen": False,
+            },
+        ],
+    }
+
+    res = auth_client.post(f"/tarjetas/{card['id']}/extracto/confirmar", json=statement_payload)
+    assert res.status_code == 200
+    body = res.json()
+    assert body["planes_creados"] == 2  # HBOMAX + AMAZON
+    assert body["planes_actualizados"] == 1  # Claude
+    assert body["planes_cerrados"] == 2  # UNIDROGAS (2/2 saldo 0) + Compra cancelada (absent)
+    assert body["flujos_creados"] == 1  # HBOMAX only (Claude already linked, AMAZON prior period)
+
+    detalle = auth_client.get(f"/tarjetas/{card['id']}").json()
+    plans_by_id = {p["id"]: p for p in detalle["planes"]}
+
+    # Claude updated in place (no duplicate) with statement values
+    claude = plans_by_id[manual_plan_id]
+    assert claude["numero_autorizacion"] == "065917"
+    assert claude["num_cuotas"] == 36
+    assert claude["cuota_actual"] == 1
+    assert claude["saldo_pendiente"] == 71306.54
+    assert claude["tasa_mensual"] == 2.1003
+    assert claude["valor_original"] == 73343.87
+    assert claude["activo"] is True
+
+    # Linked Flujo amount & date synced to statement settlement
+    flujos = auth_client.get(f"/flujo/?cuenta_id={card['id']}").json()
+    claude_flujo = next(f for f in flujos if f["id"] == manual_flujo_id)
+    assert float(claude_flujo["monto"]) == 73343.87
+    assert claude_flujo["fecha"] == "2026-11-30"
+    assert any(f["descripcion"] == "DLO*HELP.HBOMAX.COM" for f in flujos)
+    assert not any(f["descripcion"] == "AMAZON COM" for f in flujos)
+
+    # UNIDROGAS closed cleanly
+    uni = plans_by_id[unidrogas["id"]]
+    assert uni["cuota_actual"] == 2
+    assert uni["saldo_pendiente"] == 0.0
+    assert uni["activo"] is False
+
+    # Unexecuted purchase closed cleanly
+    cancelled = next(p for p in detalle["planes"] if p["descripcion"] == "Compra cancelada")
+    assert cancelled["activo"] is False
+    assert cancelled["saldo_pendiente"] == 0.0
+
+    # Re-importing exact same statement is idempotent
+    res2 = auth_client.post(f"/tarjetas/{card['id']}/extracto/confirmar", json=statement_payload)
+    assert res2.status_code == 200
+    assert res2.json()["planes_creados"] == 0
+    assert res2.json()["flujos_creados"] == 0
+
+    # Zero-balance statement with empty movimientos still closes all remaining active plans and marks corte pagado
+    res_zero = auth_client.post(
+        f"/tarjetas/{card['id']}/extracto/confirmar",
+        json={
+            "periodo_inicio": "2026-12-16",
+            "periodo_fin": "2027-01-15",
+            "fecha_limite_pago": "2027-02-04",
+            "pago_total": 0,
+            "pago_minimo": 0,
+            "actualizar_config_tarjeta": False,
+            "reconciliar_saldos": True,
+            "movimientos": [],
+        },
+    )
+    assert res_zero.status_code == 200
+    assert res_zero.json()["planes_cerrados"] == 2  # Claude + Amazon
+    detalle_after = auth_client.get(f"/tarjetas/{card['id']}").json()
+    assert detalle_after["tarjeta"]["deuda_planes"] == 0.0
+    corte_zero = next(c for c in detalle_after["cortes"] if c["periodo_fin"] == "2027-01-15")
+    assert corte_zero["estado"] == "pagado"

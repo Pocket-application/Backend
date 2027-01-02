@@ -3,13 +3,21 @@ import io
 from datetime import date
 from typing import Literal
 
+import anyio
 from fastapi import APIRouter, Depends, Query, Security
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
+from core.cache import cache_get, cache_set
 from core.timezone import today_local
 from dependencies import CurrentUser, get_current_user, get_db
-from schemas.reportes import DashboardOut, ReportesResumenOut
+from schemas.reportes import (
+    AnalizarSeccionReportesIn,
+    AnalizarSeccionReportesOut,
+    DashboardOut,
+    ReportesResumenOut,
+)
+from services.reportes_ai_service import analizar_seccion_reporte
 from services.reportes_service import (
     obtener_dashboard,
     obtener_movimientos_export,
@@ -84,3 +92,42 @@ def export_endpoint(
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="pocket-report.csv"'},
     )
+
+
+@router.post("/analizar-seccion", response_model=AnalizarSeccionReportesOut)
+async def analizar_seccion_endpoint(
+    data: AnalizarSeccionReportesIn,
+    user: CurrentUser = Security(get_current_user),
+    db: Session = Depends(get_db),
+):
+    cache_key = (
+        f"reportes:ai:{user.id}:{data.seccion}:{data.fecha_inicio}:{data.fecha_fin}:"
+        f"{data.tipo_movimiento or ''}:{data.cuenta_id or ''}:{data.categoria_id or ''}:{data.idioma}"
+    )
+    if not data.forzar_regeneracion:
+        cached = await cache_get(cache_key)
+        if cached:
+            return {**cached, "en_cache": True}
+
+    resumen = obtener_reportes_resumen(
+        db,
+        user.id,
+        data.fecha_inicio,
+        data.fecha_fin,
+        tipo_movimiento=data.tipo_movimiento,
+        cuenta_id=data.cuenta_id,
+        categoria_id=data.categoria_id,
+    )
+    result = await anyio.to_thread.run_sync(
+        lambda: analizar_seccion_reporte(
+            resumen,
+            seccion=data.seccion,
+            fecha_inicio=data.fecha_inicio,
+            fecha_fin=data.fecha_fin,
+            tipo_movimiento=data.tipo_movimiento,
+            idioma=data.idioma,
+        )
+    )
+    ttl = 600 if result["origen"] != "reglas" else 60
+    await cache_set(cache_key, result, ttl=ttl)
+    return result
